@@ -6,6 +6,20 @@
 
 Slider Rhythm MIDI 是一款面向现场演奏与编曲的 MIDI 鼓音序器，支持 AU MIDI FX 与 VST3。每条轨道通过三区推子在静音/直通与 12 个节奏槽（含 3 个过门）之间实时切换，支持分频、全局与分轨摇摆、多分区演出宏与 1–64 步进网格编辑。插件本身只输出和路由 MIDI，需配合鼓音源或采样器发声。
 
+## 下载 3asic版
+
+**v0.2.0-alpha.1 · 3asic版** 整合了 [the3asic](https://github.com/the3asic) 贡献的 [PR #1](https://github.com/zengyug-web/slider-rhythm-midi/pull/1)、[PR #2](https://github.com/zengyug-web/slider-rhythm-midi/pull/2) 和 [PR #3](https://github.com/zengyug-web/slider-rhythm-midi/pull/3)，包含实时处理与工程保存改进、演奏功能和全新深浅色界面。代号用于致谢贡献者；插件名称与标识继续保持 Slider Rhythm MIDI，方便旧工程找到插件。
+
+在 [3asic版发布页](https://github.com/zengyug-web/slider-rhythm-midi/releases/tag/v0.2.0-alpha.1) 下载编译好的 **macOS Apple Silicon AU + VST3** 或 **Windows x64 VST3** ZIP。退出宿主，解压后将完整插件文件夹复制到：
+
+- macOS AU：`~/Library/Audio/Plug-Ins/Components/`
+- macOS VST3：`~/Library/Audio/Plug-Ins/VST3/`
+- Windows VST3：`C:\Program Files\Common Files\VST3\`
+
+重启宿主，必要时重新扫描。安装包包含中英文说明与源码提交编号。Mac 为临时签名、未经 Apple 公证；Windows 未签名。Windows 的实际宿主 MIDI 路由与录音仍需要测试。
+
+**升级提示：** 先备份 DAW 工程。插件会迁移旧工程保存的状态，但本版采用三区推子和全局 Swing 的自动化参数规则，旧预览版的宿主自动化曲线不保证含义完全一致。请保留旧版供已有作品使用。新版以 `BYPASS` 取代原来的 `LIVE GENERATE` / `PLAY RECORDED MIDI` 切换。
+
 ## 核心特性
 
 - **扁平多轨界面（暗色 / 亮色主题，不截获宿主键盘）**

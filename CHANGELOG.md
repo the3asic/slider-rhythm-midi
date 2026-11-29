@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (v1.0 Release Candidate Hardening)
+## 0.2.0-alpha.1 — 3asic edition
+
+- Integrate PRs #1, #2, and #3 by the3asic, preserving contributor history.
+- Publish macOS Apple Silicon AU/VST3 and Windows x64 VST3 preview packages under the 3asic edition name. Plug-in bundle IDs and AU/VST3 identity remain unchanged.
+- Fix an integration regression where migration of mixed legacy 8th swing and 16th shuffle straightened one track; retain each legacy track’s original timing through save/reload until swing is explicitly changed.
+- Run the real-time allocation regression in a fresh child process so earlier UI activity cannot contaminate process-wide macOS heap statistics; keep the same allocation assertions and buffer workload.
+- Keep this release in alpha while the expanded workflow receives real-host testing; the parameter schema's v1.0 baseline below does not mean this package is a stable 1.0 release.
+- Migrate saved alpha project states; old DAW automation lanes may require manual adjustment because fader/swing meanings have changed. Back up existing projects before upgrading.
+
 
 ### Audio Engine, Concurrency & Real-Time Safety
 - Guard against oversized SysEx packets (`> 16384` bytes) to prevent JUCE 9.0.2 `uint16` iterator wrap hangs in `processBlock` and `processBlockBypassed`.

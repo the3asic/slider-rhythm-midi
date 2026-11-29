@@ -1,0 +1,36 @@
+Slider Rhythm MIDI v0.2.0-alpha.1 - 3asic edition
+macOS Apple Silicon (arm64): AU MIDI FX + VST3
+
+安装
+1. 退出宿主，解压 ZIP。
+2. 将 AU 文件夹里的 Slider Rhythm MIDI.component 复制到：
+   ~/Library/Audio/Plug-Ins/Components/
+3. 如需 VST3，将 VST3 文件夹里的 Slider Rhythm MIDI.vst3 复制到：
+   ~/Library/Audio/Plug-Ins/VST3/
+4. 重启宿主，必要时重新扫描。Logic 在软件乐器轨的 MIDI FX 插槽加载 AU。
+5. 在乐器插槽加载鼓音源，保持 BYPASS 关闭，启动宿主播放。
+6. Logic 录制 MIDI：在 MIDI FX 插槽菜单选择 Record MIDI to Track Here。
+   回放录好的片段时打开 BYPASS。也可以拖动 MIDI 4 BARS 导出片段。
+升级前另存旧工程并保留旧版；旧预览版宿主自动化曲线可能需要手动调整。
+此包为临时签名，未经 Apple 公证。若被系统或宿主阻止加载，请检查系统提示；
+也可以按 README.zh-CN.md 从源码构建，不要全局关闭系统安全保护。
+
+Installation
+1. Quit your DAW and extract the ZIP.
+2. Copy AU/Slider Rhythm MIDI.component to:
+   ~/Library/Audio/Plug-Ins/Components/
+3. If needed, copy VST3/Slider Rhythm MIDI.vst3 to:
+   ~/Library/Audio/Plug-Ins/VST3/
+4. Restart/rescan the host. In Logic, insert the AU in a software instrument
+   track's MIDI FX slot, above a drum instrument.
+5. Keep BYPASS off and start transport to generate MIDI.
+6. Enable Record MIDI to Track Here in Logic to record generated notes.
+   Enable BYPASS when replaying recorded clips, or drag from MIDI 4 BARS.
+Back up projects before upgrading. Earlier alpha automation may need adjustment.
+This arm64 build is ad-hoc signed, not notarized. If loading is blocked, review
+system/host messages or build from source; do not disable system-wide protections.
+
+Source and feedback / 源码与反馈
+https://github.com/zengyug-web/slider-rhythm-midi
+https://github.com/zengyug-web/slider-rhythm-midi/issues
+See README.md, README.zh-CN.md, LICENSE, THIRD-PARTY-NOTICES.txt and SOURCE-COMMIT.txt.
