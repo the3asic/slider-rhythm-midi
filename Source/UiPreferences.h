@@ -3,9 +3,12 @@
 #include <juce_core/juce_core.h>
 #include <algorithm>
 #include <cstdlib>
+#include "SafeFileIO.h"
 #include "SequencerEngine.h"
 
 namespace uiprefs {
+
+constexpr int kCurrentSchemaVersion = 3;
 
 struct Settings {
     bool darkMode = true;
@@ -37,6 +40,14 @@ inline int clampScalePercent (int raw) noexcept {
     return 125;
 }
 
+inline int64_t diskRevisionStamp (const juce::File& file = settingsFile()) {
+    if (! file.existsAsFile())
+        return 0;
+    const int64_t mtime = file.getLastModificationTime().toMilliseconds();
+    const int64_t size = file.getSize();
+    return (mtime << 12) ^ size;
+}
+
 inline Settings load (const juce::File& file = settingsFile()) {
     Settings s;
     if (! file.existsAsFile())
@@ -56,16 +67,23 @@ inline Settings load (const juce::File& file = settingsFile()) {
 }
 
 inline bool save (const Settings& s, const juce::File& file = settingsFile()) {
-    if (file.getParentDirectory().createDirectory().failed())
-        return false;
-    juce::XmlElement xml ("SliderRhythmUiPrefs");
-    xml.setAttribute ("version", 3);
-    xml.setAttribute ("darkMode", s.darkMode);
-    xml.setAttribute ("scalePercent", clampScalePercent (s.scalePercent));
-    xml.setAttribute ("verticalWheelControls", s.verticalWheelControls);
-    xml.setAttribute ("horizontalWheelControls", s.horizontalWheelControls);
-    xml.setAttribute ("inputChannelMatch", static_cast<int> (s.inputChannelMatch));
-    return file.replaceWithText (xml.toString());
+    // Preserve unknown future schema version and attributes if reading a newer file.
+    std::unique_ptr<juce::XmlElement> xml;
+    if (file.existsAsFile()) {
+        auto existing = juce::XmlDocument::parse (file);
+        if (existing != nullptr && existing->hasTagName ("SliderRhythmUiPrefs"))
+            xml = std::move (existing);
+    }
+    if (xml == nullptr)
+        xml = std::make_unique<juce::XmlElement> ("SliderRhythmUiPrefs");
+    const int existingVer = xml->getIntAttribute ("version", 0);
+    xml->setAttribute ("version", std::max (kCurrentSchemaVersion, existingVer));
+    xml->setAttribute ("darkMode", s.darkMode);
+    xml->setAttribute ("scalePercent", clampScalePercent (s.scalePercent));
+    xml->setAttribute ("verticalWheelControls", s.verticalWheelControls);
+    xml->setAttribute ("horizontalWheelControls", s.horizontalWheelControls);
+    xml->setAttribute ("inputChannelMatch", static_cast<int> (s.inputChannelMatch));
+    return safeio::atomicWriteText (file, xml->toString());
 }
 
 // Field-level read-modify-write serialized across instances and processes.

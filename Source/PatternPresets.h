@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "SafeFileIO.h"
 #include "SequencerEngine.h"
 
 namespace patternpresets {
@@ -12,8 +13,8 @@ inline juce::File folder() {
 
 inline juce::File trackFolder (const juce::String& trackName, int trackIndex,
                                const juce::File& directory = folder()) {
-    const auto name = juce::File::createLegalFileName (trackName.trim()).trimCharactersAtStart (".");
-    return directory.getChildFile (name.isNotEmpty() ? name : "TRACK " + juce::String (trackIndex + 1));
+    const juce::String fallback = "TRACK " + juce::String (trackIndex + 1);
+    return safeio::safeChildFolder (directory, trackName, fallback);
 }
 
 inline std::vector<sliderseq::Pattern> load (const juce::File& directory = folder()) {
@@ -31,7 +32,12 @@ inline std::vector<sliderseq::Pattern> load (const juce::File& directory = folde
         const auto steps = xml->getStringAttribute ("steps");
         const auto name = xml->getStringAttribute ("name");
         const int subdivision = xml->getIntAttribute ("subdivision", grid);
-        const float velocityScale = static_cast<float> (std::clamp (xml->getDoubleAttribute ("velocityScale", 1.0), 0.1, 2.0));
+        double parsedVelScale = 1.0;
+        if (xml->hasAttribute ("velocityScale")) {
+            if (! safeio::parseFiniteDoubleC (xml->getStringAttribute ("velocityScale"), parsedVelScale))
+                continue;
+        }
+        const float velocityScale = static_cast<float> (std::clamp (parsedVelScale, 0.1, 2.0));
         if (grid < 1 || grid > 64 || length < 1 || length > (version == 1 ? 16 : grid)
             || subdivision < 1 || subdivision > 64
             || steps.length() != 64 || ! steps.containsOnly ("01") || name.isEmpty())
@@ -53,18 +59,20 @@ inline bool save (const sliderseq::Pattern& preset, const juce::File& directory 
     if (directory.createDirectory().failed())
         return false;
 
+    const juce::String uid = juce::Uuid().toString();
     juce::XmlElement xml ("SliderRhythmPattern");
     xml.setAttribute ("version", 3);
-    xml.setAttribute ("subdivision", preset.subdivision);
+    xml.setAttribute ("id", "user:" + uid);
+    xml.setAttribute ("subdivision", std::clamp (preset.subdivision, 1, 64));
     xml.setAttribute ("name", juce::String (preset.name));
-    xml.setAttribute ("grid", preset.grid);
-    xml.setAttribute ("length", preset.length);
-    xml.setAttribute ("velocityScale", static_cast<double> (std::clamp (preset.velocityScale, 0.1f, 2.0f)));
+    xml.setAttribute ("grid", std::clamp (preset.grid, 1, 64));
+    xml.setAttribute ("length", std::clamp (preset.length, 1, std::clamp (preset.grid, 1, 64)));
+    xml.setAttribute ("velocityScale", static_cast<double> (safeio::safeFiniteClampFloat (preset.velocityScale, 0.1f, 2.0f, 1.0f)));
     juce::String steps;
     for (const auto enabled : preset.steps)
         steps += enabled ? "1" : "0";
     xml.setAttribute ("steps", steps);
-    return directory.getChildFile (juce::Uuid().toString() + ".xml").replaceWithText (xml.toString());
+    return safeio::atomicWriteText (directory.getChildFile (uid + ".xml"), xml.toString());
 }
 
 } // namespace patternpresets

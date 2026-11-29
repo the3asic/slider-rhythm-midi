@@ -8,6 +8,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include "SafeFileIO.h"
 #include "SequencerEngine.h"
 
 namespace trackpresets {
@@ -196,14 +197,7 @@ inline std::vector<Bank> loadUserBanks (const juce::File& directory = folder()) 
     if (! directory.isDirectory()) return out;
 
     auto parseFiniteDouble = [] (const juce::String& raw, double& outVal) -> bool {
-        const auto s = raw.trim().toStdString();
-        if (s.empty()) return false;
-        char* endPtr = nullptr;
-        const double parsed = std::strtod (s.c_str(), &endPtr);
-        if (endPtr == nullptr || *endPtr != '\0' || ! std::isfinite (parsed))
-            return false;
-        outVal = parsed;
-        return true;
+        return safeio::parseFiniteDoubleC (raw, outVal);
     };
 
     for (const auto& file : directory.findChildFiles (juce::File::findFiles, false, "*.xml")) {
@@ -296,8 +290,8 @@ inline bool saveUserBank (Bank& bank, const juce::File& directory = folder()) {
         bank.isFactory = false;
         bank.file = directory.getChildFile (uid + ".xml");
     } else if (bank.file == juce::File {}) {
-        const auto safeStem = juce::File::createLegalFileName (juce::String (bank.name)).trim();
-        bank.file = directory.getChildFile ((safeStem.isNotEmpty() ? safeStem : juce::Uuid().toString()) + ".xml");
+        const auto safeStem = safeio::sanitizePathSegment (juce::String (bank.name), juce::Uuid().toString());
+        bank.file = directory.getChildFile (safeStem + ".xml");
     }
 
     juce::XmlElement root ("SliderRhythmTrackPreset");
@@ -312,16 +306,14 @@ inline bool saveUserBank (Bank& bank, const juce::File& directory = folder()) {
         child->setAttribute ("grid", pat.grid);
         child->setAttribute ("subdivision", pat.subdivision);
         child->setAttribute ("length", pat.length);
-        const double safeVelScale = std::isfinite (pat.velocityScale)
-            ? std::clamp (static_cast<double> (pat.velocityScale), 0.1, 2.0)
-            : 1.0;
+        const double safeVelScale = safeio::safeFiniteClamp (static_cast<double> (pat.velocityScale), 0.1, 2.0, 1.0);
         child->setAttribute ("velocityScale", safeVelScale);
         juce::String steps;
         for (int i = 0; i < 64; ++i)
             steps += pat.steps[static_cast<size_t> (i)] ? "1" : "0";
         child->setAttribute ("steps", steps);
     }
-    return bank.file.replaceWithText (root.toString());
+    return safeio::atomicWriteText (bank.file, root.toString());
 }
 
 inline bool deleteUserBank (const Bank& bank) {

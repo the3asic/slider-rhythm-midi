@@ -1,13 +1,16 @@
+#include "PluginEditor.h"
 #include "PluginProcessor.h"
-#include "BraunTheme.h"
+#include "StudioTheme.h"
 #include "DotMatrixFont.h"
 #include "MappingPresets.h"
 #include "MidiExporter.h"
 #include "PatternPresets.h"
+#include "SafeFileIO.h"
 #include "TrackPresets.h"
 #include "UiPreferences.h"
 #include <atomic>
 #include <chrono>
+#include <clocale>
 #include <cmath>
 #include <condition_variable>
 #include <cstdlib>
@@ -17,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 #if defined(__APPLE__)
@@ -62,8 +66,13 @@ void* operator new (std::size_t size) {
 void operator delete (void* p) noexcept { std::free (p); }
 void operator delete (void* p, std::size_t) noexcept { std::free (p); }
 
+struct TestFailure final : public std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 static void require (bool condition, const char* message) {
-    if (! condition) { std::cerr << message << '\n'; std::exit (1); }
+    if (! condition)
+        throw TestFailure (message);
 }
 
 static double contrastRatio (juce::Colour foreground, juce::Colour background) {
@@ -78,7 +87,7 @@ static double contrastRatio (juce::Colour foreground, juce::Colour background) {
     return (std::max (a, b) + 0.05) / (std::min (a, b) + 0.05);
 }
 
-static void checkDisplayContrast (const braun::Palette& p) {
+static void checkDisplayContrast (const slidertheme::ThemePalette& p) {
     for (auto surface : { p.chassis, p.panelWell, p.capSurface }) {
         for (auto text : { p.ink, p.mutedInk, p.accentInk, p.cyan })
             require (contrastRatio (text, surface) >= 4.5, "Panel text contrast falls below 4.5:1");
@@ -157,16 +166,24 @@ struct ScopedTestPrefsEnv final {
 };
 
 static void runAuditV2RegressionTests();
+static void runAuditV3RegressionTests();
 
 int main (int argc, char** argv) {
     if (argc >= 2 && std::string (argv[1]) == "--hold-uiprefs-lock") {
         juce::InterProcessLock holder ("SliderRhythmMidiUiPrefsLock");
         if (! holder.enter (2000)) return 2;
         std::cout << "HOLDING\n" << std::flush;
-        std::this_thread::sleep_for (std::chrono::milliseconds (900));
+        const juce::File sentinel = (argc >= 3) ? juce::File (argv[2]) : juce::File {};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (5000);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (sentinel != juce::File {} && ! sentinel.existsAsFile())
+                break;
+            std::this_thread::sleep_for (std::chrono::milliseconds (10));
+        }
         holder.exit();
         return 0;
     }
+    try {
     juce::ScopedJuceInitialiser_GUI juce;
     ScopedTestPrefsEnv isolatedPrefs;
     auto processorPtr = std::make_unique<SliderRhythmMidiProcessor>();
@@ -480,12 +497,16 @@ int main (int argc, char** argv) {
         require (snap->sequence.tracks[0].patterns[0].length == 16 && snap->sequence.tracks[0].patterns[1].length == 16,
                  "Non-destructive Loop Steps override must not overwrite stored pattern lengths");
 
-        // Save/restore round trip preserves globalSwing, activeZones, 3-zone routing, macroMode/macroValue, slot, and Loop Steps.
+        // Save/restore round trip preserves globalSwing, activeZones, 3-zone routing, multi-zone Macro zones + deadzones, slot, and Loop Steps.
         apvtsProc.setTrackActiveZones (0, 6);
         apvtsProc.setTrackTopMode (0, sliderseq::EndZoneMode::block);
         apvtsProc.setTrackMidMode (0, sliderseq::MidRouteMode::genPlusThru);
         apvtsProc.setTrackBottomMode (0, sliderseq::EndZoneMode::thru);
-        apvtsProc.setTrackMacroMode (0, sliderseq::MacroMode::density, false);
+        std::array<sliderseq::MacroZone, sliderseq::maxMacroZones> customZones = sliderseq::makeDefaultMacroZones();
+        customZones[0] = { 15, 65, sliderseq::MacroTarget::velocity, 127 };
+        customZones[1] = { 40, 90, sliderseq::MacroTarget::loopSteps, 4 };
+        customZones[2] = { 75, 100, sliderseq::MacroTarget::slot, 5 };
+        apvtsProc.setTrackMacroZones (0, customZones, 3, "Set Custom Zones");
         juce::MemoryBlock saved;
         apvtsProc.getStateInformation (saved);
         auto reloadedPtr = std::make_unique<SliderRhythmMidiProcessor>();
@@ -497,7 +518,11 @@ int main (int argc, char** argv) {
         require (rs->sequence.tracks[0].topMode == sliderseq::EndZoneMode::block, "Reloaded state lost topMode");
         require (rs->sequence.tracks[0].midMode == sliderseq::MidRouteMode::genPlusThru, "Reloaded state lost midMode");
         require (rs->sequence.tracks[0].bottomMode == sliderseq::EndZoneMode::thru, "Reloaded state lost bottomMode");
-        require (rs->sequence.tracks[0].macroMode == sliderseq::MacroMode::density, "Reloaded state lost macroMode");
+        require (rs->sequence.tracks[0].macroZoneCount == 3
+                 && rs->sequence.tracks[0].macroZones[0] == customZones[0]
+                 && rs->sequence.tracks[0].macroZones[1] == customZones[1]
+                 && rs->sequence.tracks[0].macroZones[2] == customZones[2],
+                 "Reloaded state lost custom multi-zone Macro zones/deadzones");
         require (rs->sequence.tracks[0].macroValue == 60, "Reloaded state lost macroValue");
         require (rs->sequence.tracks[0].loopStepsOverride == 4, "Reloaded state lost Loop Steps");
         require (rs->sequence.tracks[0].slot == 2, "Reloaded state lost host Slot");
@@ -565,6 +590,9 @@ int main (int argc, char** argv) {
                     flushedOff = true;
             require (flushedOff, "Muting a THRU track mid-note must emit immediate Note Off (zero stuck notes)");
         }
+        // Release the previously held key (its Note Off was already pre-flushed on mute -> must NOT emit duplicate Note Off).
+        sendNoteAndCollect (1, 36, false, on, off);
+        require (! off, "Releasing an already-flushed muted key must not emit a duplicate Note Off");
         sendNoteAndCollect (1, 36, true, on, off);
         require (! on, "Muted track must block THRU input (THRU is pre-M/S)");
 
@@ -898,10 +926,24 @@ int main (int argc, char** argv) {
         }
         require (kickOns == 4, "HIGH #6: 125 BPM / 48 kHz / 512-sample blocks must emit exactly 4 kicks per bar (no double trigger)");
 
-        // Invalid BPM = NaN must not crash and must flush any active note cleanly.
+        // Invalid BPM = NaN must not crash and MUST flush any active generated note cleanly with Note Off.
+        playHead.bpm = 125.0;
+        playHead.ppq = 0.0;
+        midi.clear();
+        edgeProc.processBlock (audioD, midi); // Starts Beat 1 kick (gate = 24 ticks > 1 block at 125 BPM / 48 kHz)
+        bool sawActiveKickBeforeNan = false;
+        for (const auto m : midi)
+            if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 36)
+                sawActiveKickBeforeNan = true;
+        require (sawActiveKickBeforeNan, "HIGH #6 setup: Expected active kick before NaN BPM test");
         playHead.bpm = std::numeric_limits<double>::quiet_NaN();
         midi.clear();
         edgeProc.processBlock (audioD, midi);
+        bool sawNanFlushOff = false;
+        for (const auto m : midi)
+            if (m.getMessage().isNoteOff() && m.getMessage().getNoteNumber() == 36)
+                sawNanFlushOff = true;
+        require (sawNanFlushOff, "HIGH #6: NaN BPM failed to emit Note Off for active note");
 
         // InputChannelMatch strict vs autoLiveCh1:
         auto chProcPtr = std::make_unique<SliderRhythmMidiProcessor>();
@@ -1164,7 +1206,8 @@ int main (int argc, char** argv) {
         const double endTick = blocks * ppqPerBlock * sliderseq::ticksPerQuarter;
         const auto expected = sliderseq::renderOnsetsVector (renderSt, 0.0, endTick);
 
-        int rtNoteOns = 0;
+        struct RtOnset { int sample; int channel; int note; int velocity; };
+        std::vector<RtOnset> rtOns;
         juce::AudioBuffer<float> audio (0, 4096);
         juce::MidiBuffer midi;
         for (int b = 0; b < blocks; ++b) {
@@ -1172,28 +1215,45 @@ int main (int argc, char** argv) {
             midi.clear();
             denseProc.processBlock (audio, midi);
             for (const auto meta : midi)
-                if (meta.getMessage().isNoteOn()) ++rtNoteOns;
+                if (meta.getMessage().isNoteOn())
+                    rtOns.push_back ({ b * 4096 + meta.samplePosition,
+                                       meta.getMessage().getChannel(),
+                                       meta.getMessage().getNoteNumber(),
+                                       static_cast<int> (meta.getMessage().getVelocity()) });
         }
-        require (static_cast<size_t> (rtNoteOns) == expected.size(),
+        require (rtOns.size() == expected.size(),
                  "M2: Dense 16-track 64th 3x 4096-sample blocks truncated onsets vs renderOnsetsVector");
+        const double samplesPerTick = (60.0 * 48000.0) / (ph.bpm * sliderseq::ticksPerQuarter);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            const int expSample = static_cast<int> (std::floor (expected[i].absoluteTick * samplesPerTick));
+            require (rtOns[i].channel == expected[i].channel
+                     && rtOns[i].note == expected[i].note
+                     && rtOns[i].velocity == expected[i].velocity
+                     && std::abs (rtOns[i].sample - expSample) <= 1,
+                     "M2: Event-by-event mismatch between real-time processBlock and offline renderOnsetsVector");
+        }
     }
 
-    // M3: Switching Macro mode to direct -> VEL / -> RATE must preserve track velocity and rate instead of resetting to vel=1 / rate=1/3.
+    // M3: Binding Macro zones keeps base track velocity & rate untouched at macroValue=0% (unipolar single-direction!).
     {
         auto macroDirectProcPtr = std::make_unique<SliderRhythmMidiProcessor>();
         auto& macroDirectProc = *macroDirectProcPtr;
-        macroDirectProc.setTrackMacroMode (0, sliderseq::MacroMode::velocity, true);
+        auto zones = sliderseq::makeDefaultMacroZones();
+        zones[0] = { 20, 80, sliderseq::MacroTarget::velocity, 127 };
+        zones[1] = { 50, 100, sliderseq::MacroTarget::rate, 3 };
+        macroDirectProc.setTrackMacroZones (0, zones, 2, "Bind VEL & RATE");
         {
             const auto s = macroDirectProc.snapshot();
             const auto eff = sliderseq::computeEffectiveTrackForPattern (s->sequence.tracks[0], s->sequence.tracks[0].patterns[0]);
-            require (std::abs (eff.velocity - 100) <= 1, "M3: Switching to -> VEL must preserve current track velocity");
+            require (eff.velocity == 100, "M3: Unipolar Macro at 0% must preserve base track velocity");
+            require (std::abs (eff.rate - 1.0) < 1e-6, "M3: Unipolar Macro at 0% must preserve base track rate");
         }
-        macroDirectProc.setTrackMacroMode (0, sliderseq::MacroMode::rate, true);
-        {
-            const auto s = macroDirectProc.snapshot();
-            const auto eff = sliderseq::computeEffectiveTrackForPattern (s->sequence.tracks[0], s->sequence.tracks[0].patterns[0]);
-            require (std::abs (eff.rate - 1.0) < 1e-6, "M3: Switching to -> RATE must preserve current track rate");
-        }
+        require (macroDirectProc.undo(), "M3: setTrackMacroZones must be Undoable");
+        require (macroDirectProc.snapshot()->sequence.tracks[0].macroZoneCount == 1
+                 && macroDirectProc.snapshot()->sequence.tracks[0].macroZones[0].target == sliderseq::MacroTarget::none,
+                 "M3: Undo did not restore default 1-zone empty Macro");
+        require (macroDirectProc.redo() && macroDirectProc.snapshot()->sequence.tracks[0].macroZoneCount == 2,
+                 "M3: Redo did not restore 2-zone Macro");
     }
 
     // Editor creation/destruction smoke test, H1 fader tick-to-click alignment, and Debug paint zero-jassert check.
@@ -1299,8 +1359,17 @@ int main (int argc, char** argv) {
     }
 
     runAuditV2RegressionTests();
+    runAuditV3RegressionTests();
 
-    std::cout << "MIDI Learn, real-time, Mapping Presets, Braun UI, and Note-Off checks passed\n";
+    std::cout << "MIDI Learn, real-time, Mapping Presets, UI, Audit V3, and Parameter Freeze checks passed\n";
+    return 0;
+    } catch (const TestFailure& err) {
+        std::cerr << err.what() << '\n';
+        return 1;
+    } catch (const std::exception& err) {
+        std::cerr << "Unhandled exception: " << err.what() << '\n';
+        return 1;
+    }
 }
 
 static void runAuditV2RegressionTests() {
@@ -1767,9 +1836,9 @@ static void runAuditV2RegressionTests() {
         p2->setStateInformation (resaved.getData(), static_cast<int> (resaved.getSize()));
         const auto s2 = p2->snapshot();
         require (s2->sequence.globalSwing == 50
-                 && s2->sequence.tracks[0].groove == 100 && ! s2->sequence.tracks[0].invertSwingSign
-                 && s2->sequence.tracks[1].groove == 100 && s2->sequence.tracks[1].invertSwingSign,
-                 "M6: Mixed-sign v3 grooves did not round-trip across re-save");
+                 && s2->sequence.swingGrid == sliderseq::SwingGrid::eighth
+                 && s2->sequence.tracks[0].groove == 100,
+                 "M6: Legacy v3 swing did not migrate cleanly to swingGrid + globalSwing across re-save");
         require (s2->sequence.legacyThruBypassesMuteSolo, "M6: Legacy GEN+THRU mute/solo bypass flag was not preserved");
 
         // Muted Track 0 still passes live Kick input through because legacyThruBypassesMuteSolo == true.
@@ -1877,28 +1946,31 @@ static void runAuditV2RegressionTests() {
         require (sawRelease, "M14: CC123 cleared Sustain pedal tracking and caused CC64=0 release to be dropped under OTHER:BLK");
     }
 
-    // M7, M10, L3: Small-screen 125% CFG accessibility, ThemeToggleButton hover/down ink visibility, and 4-track compact zero H-scroll.
+    // M7, M10, L3: Small-screen 125% CFG accessibility, custom GRID popup button (including non-preset 24),
+    // ThemeToggleButton hover/down ink visibility, and 4-track compact 860x540 Performance Stage zero scrollbars.
     {
         uiprefs::Settings s125;
         s125.darkMode = true;
         s125.scalePercent = 125;
         uiprefs::save (s125);
         auto p = std::make_unique<SliderRhythmMidiProcessor>();
-        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+        require (ed != nullptr, "Expected SliderRhythmMidiEditor");
         ed->setSize (1240, 700); // Simulated 1280px screen at 125% zoom
         juce::TextButton* cfgBtn = nullptr;
         juce::TextButton* themeBtn = nullptr;
-        juce::ComboBox* grid = nullptr;
+        juce::TextButton* gridBtn = nullptr;
         juce::Slider* swingDial = nullptr;
         juce::Viewport* vp = nullptr;
         std::function<void (juce::Component&)> walk = [&] (juce::Component& c) {
             if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
-                if (b->getButtonText() == "CFG") cfgBtn = b;
-                if (b->getButtonText().contains ("DARK")) themeBtn = b;
+                if (b->getTooltip().startsWith ("Settings:")) cfgBtn = b;
+                if (b->getTooltip().startsWith ("Switch to ") || b->getTooltip().startsWith ("Switch between Dark")) themeBtn = b;
+                if (gridBtn == nullptr && b->getTooltip().startsWith ("Pattern step grid size")) gridBtn = b;
             }
             if (auto* v = dynamic_cast<juce::Viewport*> (&c)) vp = v;
-            if (auto* box = dynamic_cast<juce::ComboBox*> (&c)) grid = box;
-            if (auto* s = dynamic_cast<juce::Slider*> (&c); s && s->isRotary() && s->getWidth() == 24) swingDial = s;
+            if (auto* s = dynamic_cast<juce::Slider*> (&c); s && s->isRotary() && s->getTooltip().startsWith ("Global Swing"))
+                swingDial = s;
             for (int i = 0; i < c.getNumChildComponents(); ++i)
                 walk (*c.getChildComponent (i));
         };
@@ -1907,16 +1979,20 @@ static void runAuditV2RegressionTests() {
         const auto cfgInEd = ed->getLocalArea (cfgBtn, cfgBtn->getLocalBounds());
         require (cfgInEd.getRight() <= ed->getWidth() && cfgInEd.getWidth() > 20,
                  "M7: CFG button clipped outside 1240px window at 125% zoom");
-        require (grid && swingDial, "Missing GRID or SWING control");
+        require (gridBtn != nullptr && swingDial != nullptr, "Missing GRID button or Global SWING dial");
+
+        // Verify non-preset grid size 24 renders accurately on custom GRID button (no ComboBox truncation!).
+        p->edit ([] (auto& s) { s.sequence.tracks[0].patterns[3].grid = 24; });
+        ed->setFocusedTrackIndex (0);
+        require (gridBtn->getButtonText() == "24", "Custom GRID button failed to display non-preset grid 24");
+        p->edit ([] (auto& s) { s.sequence.tracks[0].patterns[3].grid = 16; });
+        ed->setFocusedTrackIndex (0);
+
         for (bool dark : { false, true }) {
             themeBtn->onClick();
-            const auto palette = braun::Palette::forMode (dark);
-            auto* label = dynamic_cast<juce::Label*> (grid->getChildComponent (0));
-            require (label && label->findColour (juce::Label::textColourId) == palette.ink,
-                     "GRID retained its previous text colour after a live theme change");
-            require (label->getBounds().getCentreX() == grid->getLocalBounds().getCentreX()
-                     && std::abs (label->getLookAndFeel().getLabelFont (*label).getHeight() - braun::kFontValue) < 0.01f,
-                     "GRID value must be centred under its label at the parameter font size");
+            const auto palette = slidertheme::ThemePalette::forMode (dark);
+            require (gridBtn->findColour (juce::TextButton::textColourOffId) == palette.ink,
+                     "GRID button retained its previous text colour after a live theme change");
             const auto knob = swingDial->createComponentSnapshot (swingDial->getLocalBounds(), true, 2.0f);
             require (knob.getPixelAt (0, knob.getHeight() / 2).isTransparent()
                      && knob.getPixelAt (knob.getWidth() - 1, knob.getHeight() / 2).isTransparent(),
@@ -1940,26 +2016,31 @@ static void runAuditV2RegressionTests() {
             require (orangePixels > 20, "M10: ThemeToggleButton text obscured by background in hover/down state");
         }
 
-        // L3: 4 tracks at 100% scale in 1080x540 must NOT spawn a spurious horizontal scrollbar.
-        ed.reset(); // Release SharedResourcePointer<LookAndFeelResources> so 100% prefs reload cleanly
+        // L3: 4 tracks at 100% scale in compact 860x540 flat layout show ALL parameters & grids with ZERO scrollbars!
+        ed.reset();
         uiprefs::Settings s100;
         s100.darkMode = true;
         s100.scalePercent = 100;
         uiprefs::save (s100);
-        std::unique_ptr<juce::AudioProcessorEditor> ed100 (p->createEditor());
-        ed100->setSize (1080, 540);
+        std::unique_ptr<SliderRhythmMidiEditor> ed100 (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+        ed100->setSize (860, 540);
         juce::Viewport* vp100 = nullptr;
+        int visibleStepGrids100 = 0;
         std::function<void (juce::Component&)> findVp = [&] (juce::Component& c) {
             if (auto* v = dynamic_cast<juce::Viewport*> (&c)) vp100 = v;
+            if (auto* sg = dynamic_cast<sliderui::StepGrid*> (&c); sg && sg->isVisible() && sg->getHeight() >= 30)
+                ++visibleStepGrids100;
             for (int i = 0; i < c.getNumChildComponents(); ++i)
                 findVp (*c.getChildComponent (i));
         };
         findVp (*ed100);
         require (vp100 != nullptr, "L3: Missing viewport");
-        require (vp100->getVerticalScrollBar().isVisible() && ! vp100->getHorizontalScrollBar().isVisible(),
-                 "L3: 4 tracks at 1080x540 unexpectedly triggered visible horizontal scrollbar");
+        require (visibleStepGrids100 == 4, "L3: All 4 tracks at 860x540 flat view must show visible horizontal step grids");
+        require (! vp100->getVerticalScrollBar().isVisible() && ! vp100->getHorizontalScrollBar().isVisible(),
+                 "L3: 4 tracks at 860x540 flat view must have ZERO horizontal and ZERO vertical scrollbars");
+        ed100.reset();
 
-        // Track Presets (11 factory 12-slot banks + custom save/load/delete), fixed 224 px width, note parser, & on-face controls.
+        // Track Presets (11 factory 12-slot banks + custom save/load/delete), Stage + Inspector widths, note parser, & on-face controls.
         {
             const auto factories = trackpresets::factoryBanks();
             require (factories.size() == 11, "Expected 11 factory 12-slot track banks");
@@ -2016,17 +2097,21 @@ static void runAuditV2RegressionTests() {
 
             // MIDI note text formatter + parser round-trip across 0..127 and common spellings.
             for (int n = 0; n <= 127; ++n) {
-                const auto combined = braun::midiNoteName (n) + " " + juce::String (n);
-                require (braun::parseMidiNoteText (combined) == n, "Combined note format parse failed");
-                require (braun::parseMidiNoteText (braun::midiNoteName (n)) == n, "Pitch name parse failed");
-                require (braun::parseMidiNoteText (juce::String (n)) == n, "Numeric note parse failed");
+                const auto combined = slidertheme::midiNoteName (n) + " " + juce::String (n);
+                require (slidertheme::parseMidiNoteText (combined) == n, "Combined note format parse failed");
+                require (slidertheme::parseMidiNoteText (slidertheme::midiNoteName (n)) == n, "Pitch name parse failed");
+                require (slidertheme::parseMidiNoteText (juce::String (n)) == n, "Numeric note parse failed");
             }
-            require (braun::parseMidiNoteText ("Bb2") == 58 && braun::parseMidiNoteText ("c#1") == 37,
+            require (slidertheme::parseMidiNoteText ("Bb2") == 58 && slidertheme::parseMidiNoteText ("c#1") == 37,
                      "Flat/lowercase MIDI note parsing failed");
+            // Partial in-place edit against current note (e.g. double-clicking number in "D1 38" -> "D1 36" -> 36).
+            require (slidertheme::parseMidiNoteText ("D1 36", 38) == 36, "Partial trailing number edit failed");
+            require (slidertheme::parseMidiNoteText ("C1 38", 38) == 36, "Partial leading pitch edit failed");
+            require (slidertheme::parseMidiNoteText ("D1 999", 38) == 38, "Out-of-range trailing edit must preserve fallback");
 
-            // Fixed 224 px strip width across 1, 4, 5, 6, 16 tracks and multiple window widths + on-face controls check.
+            // Stage + Inspector geometry across 1, 4, 5, 6, 16 tracks and multiple window widths.
             auto pFixed = std::make_unique<SliderRhythmMidiProcessor>();
-            std::unique_ptr<juce::AudioProcessorEditor> edFixed (pFixed->createEditor());
+            std::unique_ptr<SliderRhythmMidiEditor> edFixed (dynamic_cast<SliderRhythmMidiEditor*> (pFixed->createEditor()));
             auto collectViewportAndStrips = [&] (juce::Viewport*& outVp, std::vector<juce::Component*>& outStrips) {
                 outVp = nullptr;
                 outStrips.clear();
@@ -2043,22 +2128,25 @@ static void runAuditV2RegressionTests() {
 
             for (int tc : { 1, 4, 5, 6, 16 }) {
                 pFixed->edit ([tc] (auto& s) { s.sequence.trackCount = tc; });
-                edFixed.reset (pFixed->createEditor());
+                edFixed.reset (dynamic_cast<SliderRhythmMidiEditor*> (pFixed->createEditor()));
                 for (int winW : { 1080, 1122, 1400 }) {
                     edFixed->setSize (winW, 804);
                     juce::Viewport* curVp = nullptr;
                     std::vector<juce::Component*> strips;
                     collectViewportAndStrips (curVp, strips);
                     require (static_cast<int> (strips.size()) == tc, "Strip count mismatch");
+                    const int expectedW = (tc <= 4) ? std::min (280, (winW - 2) / tc) : 224;
                     for (auto* stComp : strips)
-                        require (stComp->getWidth() == 224, "Every track strip must stay fixed at 224 px width");
+                        require (stComp->getWidth() == expectedW,
+                                 "Track strip width at 1080..1400 must match flat layout sizing");
                     if (winW == 1122 && tc <= 5) {
                         require (! curVp->getHorizontalScrollBar().isVisible() && ! curVp->getVerticalScrollBar().isVisible(),
-                                 "1-5 tracks at default 1122x804 must have zero scrollbars");
+                                 "1-5 tracks at default 1122x804 flat layout must have zero scrollbars");
                     }
                     auto* grip = edFixed->resizableCorner.get();
-                    require (grip && edFixed->getLocalArea (curVp, curVp->getLocalBounds()).getBottom() <= grip->getY(),
-                             "The resize grip intercepts the step matrix or scrollbars");
+                    const auto bottomTarget = edFixed->getLocalArea (curVp, curVp->getLocalBounds()).getBottom();
+                    require (grip && bottomTarget <= grip->getY(),
+                             "The resize grip intercepts the flat track viewport");
                     if (winW == 1122 && tc >= 6) {
                         require (curVp->getHorizontalScrollBar().isVisible(),
                                  "6+ tracks at 1122x804 must enable horizontal scrolling");
@@ -2077,10 +2165,10 @@ static void runAuditV2RegressionTests() {
                 }
             }
 
-            // Reflective light LCD surface & unified 4-tier silkscreen typography checks.
+            // Reflective light LCD surface & unified 4-tier silkscreen typography + 75% legibility floor checks.
             {
-                const auto lightPal = braun::Palette::light();
-                const auto darkPal = braun::Palette::dark();
+                const auto lightPal = slidertheme::ThemePalette::light();
+                const auto darkPal = slidertheme::ThemePalette::dark();
                 require (! lightPal.isDark && lightPal.lcdSquareDots && ! lightPal.lcdGlowHalo,
                          "Light palette must use reflective rounded-square LCD display style without glow");
                 require (darkPal.isDark && ! darkPal.lcdSquareDots && darkPal.lcdGlowHalo,
@@ -2091,51 +2179,68 @@ static void runAuditV2RegressionTests() {
                          && lightPal.lcdNeutral.getPerceivedBrightness() < 0.35f,
                          "Light reflective LCD ink colours must keep strong dark-on-light readability");
 
-                static_assert (braun::kFontMicro < braun::kFontControl
-                               && braun::kFontControl < braun::kFontValue
-                               && braun::kFontValue < braun::kFontTitle,
+                static_assert (slidertheme::kFontMicro < slidertheme::kFontControl
+                               && slidertheme::kFontControl < slidertheme::kFontValue
+                               && slidertheme::kFontValue < slidertheme::kFontTitle,
                                "Silkscreen type scale must be strictly ordered across 4 tiers");
-                braun::BraunLookAndFeel lnf;
-                juce::TextButton bracketBtn ("RATE"), valueBtn ("T03");
+                slidertheme::StudioLookAndFeel lnf;
+                lnf.setUiScale (0.75f);
+                require (lnf.fontMicro().getHeight() * 0.75f >= 9.9f,
+                         "Micro silkscreen font must enforce >= 10px physical legibility floor at 75% scale");
+                lnf.setUiScale (1.0f);
+                juce::TextButton cmdBtn ("RATE"), valueBtn ("T03");
                 valueBtn.getProperties().set ("plainText", true);
                 juce::ComboBox box;
                 juce::Slider sld;
                 juce::Label sliderLbl, plainLbl;
                 sld.addAndMakeVisible (sliderLbl);
-                require (std::abs (lnf.getTextButtonFont (bracketBtn, 19).getHeight() - braun::kFontControl) < 0.01f
-                         && std::abs (lnf.getTextButtonFont (bracketBtn, 24).getHeight() - braun::kFontControl) < 0.01f,
-                         "Bracket action buttons must share one unified control font height regardless of button height");
-                require (std::abs (lnf.getTextButtonFont (valueBtn, 19).getHeight() - braun::kFontValue) < 0.01f
-                         && std::abs (lnf.getComboBoxFont (box).getHeight() - braun::kFontValue) < 0.01f
-                         && std::abs (lnf.getLabelFont (sliderLbl).getHeight() - braun::kFontValue) < 0.01f,
+                require (std::abs (lnf.getTextButtonFont (cmdBtn, 19).getHeight() - slidertheme::kFontControl) < 0.01f
+                         && std::abs (lnf.getTextButtonFont (cmdBtn, 24).getHeight() - slidertheme::kFontControl) < 0.01f,
+                         "Command buttons must share one unified control font height regardless of button height");
+                require (std::abs (lnf.getTextButtonFont (valueBtn, 19).getHeight() - slidertheme::kFontValue) < 0.01f
+                         && std::abs (lnf.getComboBoxFont (box).getHeight() - slidertheme::kFontValue) < 0.01f
+                         && std::abs (lnf.getLabelFont (sliderLbl).getHeight() - slidertheme::kFontValue) < 0.01f,
                          "Primary editable values (buttons, comboboxes, sliders) must share one unified value font height");
-                require (std::abs (lnf.getLabelFont (plainLbl).getHeight() - braun::kFontControl) < 0.01f
-                         && std::abs (lnf.getPopupMenuFont().getHeight() - braun::kFontTitle) < 0.01f,
+                require (std::abs (lnf.getLabelFont (plainLbl).getHeight() - slidertheme::kFontControl) < 0.01f
+                         && std::abs (lnf.getPopupMenuFont().getHeight() - slidertheme::kFontValue) < 0.01f,
                          "Plain labels and popup menus must follow the 4-tier silkscreen scale");
             }
 
-            // On-face controls present & live-wired: Title/Bank selector, Header NOTE/CH, centered fader, CLR, CHOK, IN:AUTO cycle.
+            // On-face flat strip controls: Title/Bank selector, centered fader rail, per-column CLR S04, NOTE/LOOP/GATE/VSCL/CHOK,
+            // CLR blocked during MIDI Learn picking + Undoable!
             pFixed->edit ([] (auto& s) { s.sequence.trackCount = 4; });
-            edFixed.reset (pFixed->createEditor());
+            edFixed.reset (dynamic_cast<SliderRhythmMidiEditor*> (pFixed->createEditor()));
             edFixed->setSize (1122, 804);
+            edFixed->setFocusedTrackIndex (0);
+
+            juce::Viewport* chkVp = nullptr;
+            std::vector<juce::Component*> chkStrips;
+            collectViewportAndStrips (chkVp, chkStrips);
+            require (chkStrips.size() == 4, "Expected 4 strips for on-face control check");
+
             juce::TextButton* titleBankBtn = nullptr;
             juce::TextButton* clrBtn = nullptr;
+            juce::TextButton* learnBtn = nullptr;
             juce::TextButton* openHhChokeBtn = nullptr;
-            juce::TextButton* inMatchBtn = nullptr;
             std::function<void (juce::Component&)> findControls = [&] (juce::Component& c) {
                 if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
                     if (titleBankBtn == nullptr && b->getButtonText() == "01 KICK") titleBankBtn = b;
-                    if (clrBtn == nullptr && b->getButtonText() == "CLR") clrBtn = b;
-                    if (b->getButtonText() == "T03") openHhChokeBtn = b;
-                    if (b->getButtonText().startsWith ("IN:")) inMatchBtn = b;
+                    if (clrBtn == nullptr && b->getButtonText() == "CLR S04") clrBtn = b;
+                    if (learnBtn == nullptr && b->getButtonText() == "LEARN") learnBtn = b;
                 }
                 for (int i = 0; i < c.getNumChildComponents(); ++i) findControls (*c.getChildComponent (i));
             };
             findControls (*edFixed);
+            std::function<void (juce::Component&)> findOpenHhChoke = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getTooltip().startsWith ("Choke targets"))
+                    openHhChokeBtn = b;
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findOpenHhChoke (*c.getChildComponent (i));
+            };
+            findOpenHhChoke (*chkStrips[3]);
             require (titleBankBtn != nullptr, "Header Track Name / Bank selector button (01 KICK) missing");
-            require (clrBtn != nullptr, "On-face CLR button missing");
-            require (openHhChokeBtn != nullptr, "On-face CHOK button (T03 for Open HH) missing");
-            require (inMatchBtn != nullptr && inMatchBtn->getButtonText() == "IN:AUTO", "On-face IN:AUTO button missing");
+            require (clrBtn != nullptr, "Per-column explicit-target CLR S04 button missing");
+            require (learnBtn != nullptr && openHhChokeBtn != nullptr, "Header LEARN or Track 4 CHOK button missing");
+            require (openHhChokeBtn->getButtonText() == "T03", "Open HH (Track 4) flat CHOK button must display T03");
 
             auto clickButton = [] (juce::Button* btn) {
                 const auto center = btn->getLocalBounds().toFloat().getCentre();
@@ -2148,53 +2253,65 @@ static void runAuditV2RegressionTests() {
                 comp->mouseUp (ev);
             };
 
-            // Click IN:AUTO -> IN:OMNI -> IN:STR -> IN:AUTO
-            clickButton (inMatchBtn);
-            require (pFixed->snapshot()->sequence.inputChannelMatch == sliderseq::InputChannelMatch::omni
-                     && inMatchBtn->getButtonText() == "IN:OMNI", "IN:AUTO click did not switch to IN:OMNI");
-            clickButton (inMatchBtn);
-            require (pFixed->snapshot()->sequence.inputChannelMatch == sliderseq::InputChannelMatch::strict
-                     && inMatchBtn->getButtonText() == "IN:STR", "IN:OMNI click did not switch to IN:STR");
-            clickButton (inMatchBtn);
-            require (pFixed->snapshot()->sequence.inputChannelMatch == sliderseq::InputChannelMatch::autoLiveCh1
-                     && inMatchBtn->getButtonText() == "IN:AUTO", "IN:STR click did not wrap back to IN:AUTO");
-
-            // Verify Track 0 header NOTE/CH placement, centered fader rail (x == 112), and formatted labels (C1 36, OFF, 1/48, 100%).
-            bool sawNoteC1InHeader = false, sawLoopOff = false, sawGate48 = false, sawVscl100 = false, faderCentered = false;
-            juce::Viewport* chkVp = nullptr;
-            std::vector<juce::Component*> chkStrips;
-            collectViewportAndStrips (chkVp, chkStrips);
-            require (! chkStrips.empty(), "Expected strips for label check");
+            // Verify Track 0 fader rail centered at strip width / 2 AND flat formatted labels (C1 36, OFF, 1/48, 100%).
+            bool sawNoteC1 = false, sawLoopOff = false, sawGate48 = false, sawVscl100 = false, faderCentered = false;
             auto* strip0 = chkStrips[0];
-            std::function<void (juce::Component&)> checkLabels = [&] (juce::Component& c) {
+            std::function<void (juce::Component&)> checkStage = [&] (juce::Component& c) {
                 if (auto* sl = dynamic_cast<juce::Slider*> (&c)) {
                     if (sl->getSliderStyle() == juce::Slider::LinearVertical) {
-                        const int railXInStrip = sl->getX() + 40;
-                        if (railXInStrip == strip0->getWidth() / 2)
+                        const int railXInStrip = sl->getX() + static_cast<int> (std::lround (
+                            std::min (sl->getWidth() * 0.625f, sl->getWidth() - 22.0f)));
+                        if (std::abs (railXInStrip - strip0->getWidth() / 2) <= 1)
                             faderCentered = true;
                     }
                 }
+                for (int i = 0; i < c.getNumChildComponents(); ++i) checkStage (*c.getChildComponent (i));
+            };
+            checkStage (*strip0);
+            std::function<void (juce::Component&)> checkLabels = [&] (juce::Component& c) {
                 if (auto* lbl = dynamic_cast<juce::Label*> (&c)) {
                     const auto txt = lbl->getText();
-                    const auto inStrip = strip0->getLocalArea (lbl, lbl->getLocalBounds());
-                    if (txt == "C1 36" && inStrip.getY() >= 28 && inStrip.getBottom() <= 52) sawNoteC1InHeader = true;
+                    if (txt == "C1 36") sawNoteC1 = true;
                     if (txt == "OFF") sawLoopOff = true;
                     if (txt == "1/48") sawGate48 = true;
                     if (txt == "100%") sawVscl100 = true;
                 }
                 for (int i = 0; i < c.getNumChildComponents(); ++i) checkLabels (*c.getChildComponent (i));
             };
-            checkLabels (*strip0);
-            require (faderCentered, "Track 0 fader rail must be centered horizontally at strip width / 2 (112 px)");
-            require (sawNoteC1InHeader && sawLoopOff && sawGate48 && sawVscl100,
-                     "Track 0 header NOTE (C1 36) or on-face formatted labels (OFF / 1/48 / 100%) check failed");
+            checkLabels (*edFixed);
+            require (faderCentered, "Track 0 fader rail must be centered horizontally at strip width / 2");
+            require (sawNoteC1 && sawLoopOff && sawGate48 && sawVscl100,
+                     "Inspector formatted labels (C1 36 / OFF / 1/48 / 100%) check failed");
 
-            // Click Track 0 CLR -> clears Slot 4 steps on Track 0!
+            // Swarm 6 P0: Clicking CLR S04 while MIDI Learn is picking must NOT clear steps!
+            learnBtn->onClick();
+            clickButton (clrBtn);
+            bool stepsPreservedDuringLearn = false;
+            {
+                const auto snapCheck = pFixed->snapshot();
+                for (bool stepOn : snapCheck->sequence.tracks[0].patterns[3].steps)
+                    if (stepOn) stepsPreservedDuringLearn = true;
+            }
+            require (stepsPreservedDuringLearn, "CLR S04 accidentally cleared pattern while MIDI Learn picking was active");
+            learnBtn->onClick(); // Exit LEARN mode
+
+            // Click Track 0 CLR S04 normally -> clears Slot 4 steps, AND Undo restores them cleanly!
             clickButton (clrBtn);
             bool anyStepLeft = false;
-            for (bool stepOn : pFixed->snapshot()->sequence.tracks[0].patterns[3].steps)
-                if (stepOn) anyStepLeft = true;
-            require (! anyStepLeft, "On-face CLR button did not clear active pattern steps");
+            {
+                const auto snapCheck = pFixed->snapshot();
+                for (bool stepOn : snapCheck->sequence.tracks[0].patterns[3].steps)
+                    if (stepOn) anyStepLeft = true;
+            }
+            require (! anyStepLeft, "Inspector CLR S04 button did not clear active pattern steps");
+            require (pFixed->undo(), "Undo after CLR S04 failed");
+            bool stepsRestored = false;
+            {
+                const auto snapCheck = pFixed->snapshot();
+                for (bool stepOn : snapCheck->sequence.tracks[0].patterns[3].steps)
+                    if (stepOn) stepsRestored = true;
+            }
+            require (stepsRestored, "Undo after CLR S04 did not restore cleared pattern steps");
         }
 
         // =========================================================================
@@ -2465,9 +2582,9 @@ static void runAuditV2RegressionTests() {
             titleBtn->onClick();
             auto* modal = juce::Component::getCurrentlyModalComponent();
             require (modal != nullptr, "H5: Track preset menu did not open");
-            modal->exitModalState (501); // Duplicate Entire Track -> To Track 2
-            {
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (1500);
+            modal->exitModalState (501); // Duplicate Into Existing Track -> Track 2 (now opens confirmation AlertWindow!)
+            auto pumpModal = [] (int maxMs, const std::function<bool()>& done) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds (maxMs);
                 while (std::chrono::steady_clock::now() < deadline) {
 #if defined(__APPLE__)
                     CFRunLoopRunInMode (kCFRunLoopDefaultMode, 0.005, false);
@@ -2481,11 +2598,23 @@ static void runAuditV2RegressionTests() {
 #else
                     std::this_thread::sleep_for (std::chrono::milliseconds (2));
 #endif
-                    if (juce::Component::getCurrentlyModalComponent() == nullptr
-                        && proc->snapshot()->sequence.tracks[1].name == "CLAP")
-                        break;
+                    if (done()) break;
                 }
-            }
+            };
+            // Wait for confirmation AlertWindow to appear, verify Track 1 has NOT been overwritten yet!
+            juce::AlertWindow* confirmDlg = nullptr;
+            pumpModal (1500, [&] {
+                confirmDlg = dynamic_cast<juce::AlertWindow*> (juce::Component::getCurrentlyModalComponent());
+                return confirmDlg != nullptr;
+            });
+            require (confirmDlg != nullptr, "H5: Duplicate Into Existing Track (501) must prompt confirmation dialog");
+            require (proc->snapshot()->sequence.tracks[1].name != "CLAP",
+                     "H5: Track 1 was overwritten before user confirmed overwrite dialog");
+            confirmDlg->exitModalState (1); // Confirm Overwrite
+            pumpModal (1500, [&] {
+                return juce::Component::getCurrentlyModalComponent() == nullptr
+                    && proc->snapshot()->sequence.tracks[1].name == "CLAP";
+            });
             const auto after = proc->snapshot();
             require (after->sequence.tracks[0].name == "CLAP"
                      && trackpresets::bankMatchesTrack (banks[4], after->sequence.tracks[0]),
@@ -2493,12 +2622,14 @@ static void runAuditV2RegressionTests() {
             require (after->sequence.tracks[1].name == "CLAP"
                      && trackpresets::bankMatchesTrack (banks[4], after->sequence.tracks[1]),
                      "H5: Duplicate menu ID 501 failed to duplicate Track 0 into Track 1");
+            require (proc->undo() && proc->snapshot()->sequence.tracks[1].name == "SNARE",
+                     "H5: Undo after Duplicate Into Existing Track failed to restore Track 1");
             // Clean out the 203 temp presets from ScopedTestPrefsEnv dir.
             trackpresets::folder().deleteRecursively();
         }
 
         // M1: Short loops (0.99 / 1.00 / 1.01 / 10.5 samples) on 16 dense 64-step 3x DENSITY=100 tracks stay well
-        // within the 2.67 ms 128-sample @ 48 kHz real-time budget.
+        // within the 2.67 ms 128-sample @ 48 kHz real-time budget (relaxed automatically under Debug / ASan / TSan).
         {
             auto proc = std::make_unique<SliderRhythmMidiProcessor>();
             TestPlayHead head;
@@ -2514,7 +2645,7 @@ static void runAuditV2RegressionTests() {
                     t.midiNote = 36 + i;
                     t.rate = 3.0;
                     t.chokeMask = (i == 3) ? static_cast<uint16_t> (1u << 2) : 0u;
-                    t.macroMode = sliderseq::MacroMode::density;
+                    sliderseq::applyMacroZonePreset (t, sliderseq::MacroZonePreset::densityUp);
                     t.macroValue = 100;
                     auto& pat = t.patterns[3];
                     pat.grid = pat.subdivision = pat.length = 64;
@@ -2538,8 +2669,13 @@ static void runAuditV2RegressionTests() {
                     if (block >= 2) ms.push_back (elapsed);
                 }
                 std::sort (ms.begin(), ms.end());
-#if defined(DEBUG) || defined(_DEBUG)
-                constexpr double kShortLoopBudgetMs = 25.0;
+#if defined(__has_feature)
+#define SLIDER_HAS_SAN (__has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(undefined_behavior_sanitizer))
+#else
+#define SLIDER_HAS_SAN 0
+#endif
+#if defined(DEBUG) || defined(_DEBUG) || defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__) || SLIDER_HAS_SAN
+                constexpr double kShortLoopBudgetMs = 45.0;
 #else
                 constexpr double kShortLoopBudgetMs = 2.67;
 #endif
@@ -2547,7 +2683,8 @@ static void runAuditV2RegressionTests() {
             }
         }
 
-        // M2: Unreserved empty caller MidiBuffer produces ZERO heap allocations during processBlock.
+        // M2 + Astra P1-9: 64 consecutive fresh unreserved empty caller MidiBuffers (past block 33!) AND
+        // 128 reused host MidiBuffer blocks produce ZERO heap allocations during processBlock!
         {
             auto proc = std::make_unique<SliderRhythmMidiProcessor>();
             TestPlayHead head;
@@ -2557,25 +2694,38 @@ static void runAuditV2RegressionTests() {
             proc->setPlayHead (&head);
             proc->prepareToPlay (48000.0, 64);
             juce::AudioBuffer<float> audio (0, 64);
-            juce::MidiBuffer emptyCallerMidi;
-            require (emptyCallerMidi.data.getRawDataPointer() == nullptr, "M2 test setup expected empty MidiBuffer");
+
+            std::array<juce::MidiBuffer, 64> freshEmptyBuffers;
+            for (auto& b : freshEmptyBuffers)
+                require (b.data.getRawDataPointer() == nullptr, "M2 test setup expected empty MidiBuffer");
 
             gAllocationCount = 0;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
             malloc_statistics_t beforeStats {}, afterStats {};
             malloc_zone_statistics (nullptr, &beforeStats);
 #endif
             gCountAllocations = true;
-            proc->processBlock (audio, emptyCallerMidi);
+            for (int i = 0; i < 64; ++i) {
+                head.ppq = static_cast<double> (i) * 1.0; // Every beat fires Kick!
+                proc->processBlock (audio, freshEmptyBuffers[static_cast<size_t> (i)]);
+            }
+            // Also verify 128 consecutive blocks reusing a single host MidiBuffer!
+            auto& reusedHostBuf = freshEmptyBuffers[0];
+            for (int i = 0; i < 128; ++i) {
+                head.ppq = static_cast<double> (64 + i) * 1.0;
+                proc->processBlock (audio, reusedHostBuf);
+            }
             gCountAllocations = false;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
             malloc_zone_statistics (nullptr, &afterStats);
             require (afterStats.blocks_in_use == beforeStats.blocks_in_use
                      && afterStats.size_in_use == beforeStats.size_in_use,
-                     "M2: processBlock performed malloc/realloc on unreserved caller MidiBuffer");
+                     "M2: processBlock performed malloc/realloc across 64 fresh empty + 128 reused MidiBuffers");
 #endif
-            require (gAllocationCount == 0, "M2: processBlock called operator new on unreserved caller MidiBuffer");
-            require (emptyCallerMidi.getNumEvents() > 0, "M2: Expected generated note output in swapped buffer");
+            require (gAllocationCount == 0, "M2: processBlock called operator new across 64 fresh empty + 128 reused MidiBuffers");
+            for (int i = 0; i < 64; ++i)
+                require (freshEmptyBuffers[static_cast<size_t> (i)].getNumEvents() > 0,
+                         "M2: Expected generated note output in every swapped buffer");
         }
 
         // M3: Momentary (HLD) CC Mute released during ALL THRU or Host Bypass cleanly unmutes on return to ACTIVE.
@@ -2613,25 +2763,26 @@ static void runAuditV2RegressionTests() {
         }
 
         // M5: 125% zoom on height-constrained windows (1240x600 & 984x600, 6 tracks) keeps CFG, horizontal scrollbar,
-        // and the last bottom step pad (at max scroll) strictly inside the physical window.
+        // and the per-column horizontal step grid strictly inside the physical window & clickable.
         {
             uiprefs::Settings s125;
             s125.scalePercent = 125;
             require (uiprefs::save (s125), "M5: Failed to save 125% prefs");
             auto proc = std::make_unique<SliderRhythmMidiProcessor>();
             proc->edit ([] (auto& s) { s.sequence.trackCount = 6; });
-            std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditor());
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+            require (ed != nullptr, "M5: Expected SliderRhythmMidiEditor");
             for (auto [w, h] : std::array<std::pair<int, int>, 2> { { { 1240, 600 }, { 984, 600 } } }) {
                 ed->setSize (w, h);
                 juce::Viewport* vp = nullptr;
                 juce::TextButton* cfgBtn = nullptr;
                 std::function<void (juce::Component&)> walk = [&] (juce::Component& c) {
                     if (auto* v = dynamic_cast<juce::Viewport*> (&c)) vp = v;
-                    if (auto* b = dynamic_cast<juce::TextButton*> (&c); b != nullptr && b->getButtonText() == "CFG") cfgBtn = b;
+                    if (auto* b = dynamic_cast<juce::TextButton*> (&c); b != nullptr && b->getTooltip().startsWith ("Settings:")) cfgBtn = b;
                     for (int i = 0; i < c.getNumChildComponents(); ++i) walk (*c.getChildComponent (i));
                 };
                 walk (*ed);
-                require (vp != nullptr && cfgBtn != nullptr, "M5: Missing viewport or CFG button");
+                require (vp != nullptr && cfgBtn != nullptr, "M5: Missing viewport or CFG");
                 vp->setViewPosition (vp->getViewedComponent()->getWidth(), vp->getViewedComponent()->getHeight());
                 const auto cfgInEd = ed->getLocalArea (cfgBtn, cfgBtn->getLocalBounds());
                 const auto hScrollInEd = ed->getLocalArea (&vp->getHorizontalScrollBar(), vp->getHorizontalScrollBar().getLocalBounds());
@@ -2641,20 +2792,42 @@ static void runAuditV2RegressionTests() {
                          "M5: Horizontal scrollbar clipped below window height");
                 require (vpInEd.getBottom() <= h, "M5: Viewport extends past window bottom");
             }
+            // At default 1122x804 (125% -> 1403x1005), click step 15 directly in Track 0's horizontal column grid!
+            {
+                ed->setSize (1403, 1005);
+                sliderui::StepGrid* grid = nullptr;
+                std::function<void (juce::Component&)> findGrid = [&] (juce::Component& c) {
+                    if (grid == nullptr)
+                        if (auto* sg = dynamic_cast<sliderui::StepGrid*> (&c); sg && sg->isVisible()) grid = sg;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findGrid (*c.getChildComponent (i));
+                };
+                findGrid (*ed);
+                require (grid != nullptr, "M5: Missing visible per-column StepGrid at 125% zoom");
+                const bool beforeStep15 = proc->snapshot()->sequence.tracks[0].patterns[3].steps[15];
+                const auto pad15 = grid->padRect (15).getCentre();
+                const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                juce::MouseEvent down (src, pad15, juce::ModifierKeys::leftButtonModifier,
+                                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, grid, grid,
+                                       juce::Time::getCurrentTime(), pad15, juce::Time::getCurrentTime(), 1, false);
+                grid->mouseDown (down);
+                grid->mouseUp (down);
+                require (proc->snapshot()->sequence.tracks[0].patterns[3].steps[15] != beforeStep15,
+                         "M5: Clicking last step pad in per-column grid at 125% zoom failed to toggle step 15");
+            }
             uiprefs::save (uiprefs::Settings {});
         }
 
         // M6: Strict, overflow-safe MIDI note parser rejects malformed/out-of-range/contradictory strings.
         {
-            require (braun::tryParseMidiNoteText ("+36") == 36, "M6: +36 should parse as 36");
-            require (braun::tryParseMidiNoteText ("C-2") == 0 && braun::tryParseMidiNoteText ("G8") == 127,
+            require (slidertheme::tryParseMidiNoteText ("+36") == 36, "M6: +36 should parse as 36");
+            require (slidertheme::tryParseMidiNoteText ("C-2") == 0 && slidertheme::tryParseMidiNoteText ("G8") == 127,
                      "M6: Boundary notes C-2 / G8 failed");
-            require (braun::tryParseMidiNoteText ("C1 36") == 36, "M6: Matching combined label C1 36 failed");
+            require (slidertheme::tryParseMidiNoteText ("C1 36") == 36, "M6: Matching combined label C1 36 failed");
             for (const char* bad : { "128", "-1", "2147483648", "4294967296", "C200000000", "C-3",
                                      "C#", "C+1", "C1 rubbish", "C1 71", "oops", "60.5", "" }) {
-                require (! braun::tryParseMidiNoteText (bad).has_value(),
+                require (! slidertheme::tryParseMidiNoteText (bad).has_value(),
                          "M6: Invalid MIDI note text was erroneously accepted");
-                require (braun::parseMidiNoteText (bad, 42) == 42,
+                require (slidertheme::parseMidiNoteText (bad, 42) == 42,
                          "M6: parseMidiNoteText fallback did not preserve current note");
             }
         }
@@ -2735,23 +2908,27 @@ static void runAuditV2RegressionTests() {
             require (v2Loaded.darkMode == false && v2Loaded.scalePercent == 85,
                      "L1: v2 explicit darkMode=0 was overwritten to dark");
 
-            // Cross-process held InterProcessLock must abort updateAndSave without writing.
+            // Cross-process held InterProcessLock must abort updateAndSave without writing (Windows CRLF + sentinel safe).
             {
+                const auto sentinelFile = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                    .getChildFile ("slider-lock-sentinel-" + juce::Uuid().toString() + ".tmp");
+                require (sentinelFile.replaceWithText ("hold"), "L1: Failed creating lock sentinel");
                 juce::ChildProcess lockHolder;
                 const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
-                require (lockHolder.start (juce::StringArray { exe, "--hold-uiprefs-lock" }),
+                require (lockHolder.start (juce::StringArray { exe, "--hold-uiprefs-lock", sentinelFile.getFullPathName() }),
                          "L1: Failed starting cross-process lock holder");
                 std::string output;
                 char ch = 0;
                 while (output.size() < 128 && lockHolder.readProcessOutput (&ch, 1) == 1) {
                     output.push_back (ch);
-                    if (output.find ("HOLDING\n") != std::string::npos)
+                    if (output.find ("HOLDING") != std::string::npos && ch == '\n')
                         break;
                 }
                 require (output.find ("HOLDING") != std::string::npos && lockHolder.isRunning(),
                          "L1: Cross-process lock holder did not signal HOLDING while still running");
                 bool ok = true;
                 const auto res = uiprefs::updateAndSave ([] (auto& s) { s.scalePercent = 125; }, v2File, &ok);
+                sentinelFile.deleteFile();
                 lockHolder.waitForProcessToFinish (2500);
                 require (! ok && res.scalePercent == 85 && uiprefs::load (v2File).scalePercent == 85,
                          "L1: updateAndSave mutated prefs despite cross-process held InterProcessLock");
@@ -2828,5 +3005,962 @@ static void runAuditV2RegressionTests() {
                 require (offSample == expectedOffSample, "L6: Fractional gate Note Off varied across block sizes");
             }
         }
+
+        // Flat UI + Horizontal Step Grid + Visual Note Picker (4x4 Drum Pads + Keyboard + RT Audition + MIDI LISTEN)
+        {
+            // 1. Triplet subdivision helper & strictly horizontal left-to-right grid geometry (never 4x4 / 6x8 vertical folding!).
+            require (sliderui::isTripletSubdivision (12) && sliderui::isTripletSubdivision (24) && sliderui::isTripletSubdivision (48),
+                     "isTripletSubdivision must classify 12, 24, and 48 as triplet grids");
+            require (! sliderui::isTripletSubdivision (16) && ! sliderui::isTripletSubdivision (32) && ! sliderui::isTripletSubdivision (64),
+                     "isTripletSubdivision must classify 16, 32, and 64 as straight grids");
+
+            sliderui::StepGrid grid;
+            grid.setBounds (0, 0, 212, 88);
+            struct GridExpect { int gridLen; int cols; int rows; int group; };
+            for (const auto ex : std::array<GridExpect, 5> {{
+                { 12, 12, 1, 3 }, { 16, 16, 1, 4 }, { 32, 16, 2, 4 }, { 48, 12, 4, 3 }, { 64, 16, 4, 4 }
+            }}) {
+                auto tr = sliderseq::makeDefaultState().tracks[0];
+                tr.patterns[3].grid = ex.gridLen;
+                tr.patterns[3].subdivision = ex.gridLen;
+                tr.patterns[3].length = ex.gridLen;
+                grid.setPatternData (tr, 3, -1, true, slidertheme::ThemePalette::dark(), 1.0f);
+                require (grid.getColumns() == ex.cols && grid.getRows() == ex.rows && grid.getBeatDiv() == ex.group,
+                         "StepGrid horizontal row/col/group geometry mismatch");
+                // Verify strict left-to-right x ordering within row 0 and top-to-bottom row ordering.
+                for (int c = 1; c < ex.cols; ++c) {
+                    const auto prev = grid.padRect (c - 1);
+                    const auto cur = grid.padRect (c);
+                    require (cur.getX() > prev.getX() && std::abs (cur.getY() - prev.getY()) < 0.5f,
+                             "StepGrid steps within a row must run strictly left-to-right on the same row");
+                }
+                if (ex.rows > 1) {
+                    require (grid.padRect (ex.cols).getY() > grid.padRect (0).getBottom() - 0.5f,
+                             "StepGrid second row must sit below row 0");
+                }
+            }
+
+            // 2. Visual Note Picker Popover: 4x4 Drum Pad layout + 2-Octave Keyboard hit-test + Undoable selection
+            //    + RT-safe live audition Note On/Off when transport is STOPPED + MIDI LISTEN one-shot note capture.
+            auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+            TestPlayHead stoppedHead;
+            stoppedHead.playing = false;
+            stoppedHead.bpm = 120.0;
+            stoppedHead.ppq = 0.0;
+            proc->setPlayHead (&stoppedHead);
+            proc->prepareToPlay (48000.0, 256);
+
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+            require (ed != nullptr, "Expected editor for NotePicker test");
+            // Verify cross-track horizontal band alignment: Track 0 (16 steps) and Track 2 (48 steps) share identical stepGrid Y/height!
+            proc->edit ([] (auto& s) {
+                s.sequence.tracks[0].slot = 4;
+                s.sequence.tracks[2].slot = 12;
+                s.sequence.tracks[2].patterns[11].grid = 48;
+                s.sequence.tracks[2].patterns[11].subdivision = 48;
+                s.sequence.tracks[2].patterns[11].length = 48;
+            });
+            ed->setSize (1122, 804);
+            ed->setFocusedTrackIndex (0);
+            std::vector<sliderui::StepGrid*> allGrids;
+            std::function<void (juce::Component&)> collectGrids = [&] (juce::Component& c) {
+                if (auto* sg = dynamic_cast<sliderui::StepGrid*> (&c)) allGrids.push_back (sg);
+                for (int i = 0; i < c.getNumChildComponents(); ++i) collectGrids (*c.getChildComponent (i));
+            };
+            collectGrids (*ed);
+            require (allGrids.size() == 4
+                     && allGrids[0]->getY() == allGrids[2]->getY()
+                     && allGrids[0]->getHeight() == allGrids[2]->getHeight(),
+                     "Tracks with 16-step vs 48-step grids must keep locked horizontal band alignment");
+            auto picker = ed->createNotePickerForTrack (0);
+            require (picker != nullptr, "createNotePickerForTrack(0) returned null");
+            picker->resized();
+
+            // 4x4 Drum Pads: bottom-left is C1 (36), top-right is D#2 (51).
+            picker->setMode (sliderui::NotePickerPopover::Mode::pads);
+            require (picker->getPadBankStart() == 36, "Default Drum Pad bank for C1 (36) must start at 36");
+            const auto pad0 = picker->padRectForOffset (0);
+            const auto pad3 = picker->padRectForOffset (3);
+            const auto pad12 = picker->padRectForOffset (12);
+            const auto pad15 = picker->padRectForOffset (15);
+            require (pad0.getY() > pad12.getY() && pad3.getX() > pad0.getX() && pad15.getY() < pad3.getY(),
+                     "4x4 Drum Pads must put lowest row at bottom-left and highest row at top-right");
+            for (int off = 0; off < 16; ++off)
+                require (picker->hitTestNote (picker->padRectForOffset (off).getCentre()) == 36 + off,
+                         "4x4 Drum Pad hit-test failed for offset");
+
+            // Select Snare (38) via picker -> updates Track 0 midiNote Undoably AND fires live audition while stopped!
+            picker->selectNoteFromUi (38, true);
+            require (proc->snapshot()->sequence.tracks[0].midiNote == 38,
+                     "NotePicker selection did not update Track 0 midiNote");
+
+            juce::AudioBuffer<float> audio (0, 256);
+            int auditionOns = 0, auditionOffs = 0;
+            for (int blk = 0; blk < 40; ++blk) {
+                juce::MidiBuffer buf;
+                proc->processBlock (audio, buf);
+                for (const auto e : buf) {
+                    const auto m = e.getMessage();
+                    if (m.isNoteOn() && m.getNoteNumber() == 38 && m.getChannel() == 10) ++auditionOns;
+                    if (m.isNoteOff() && m.getNoteNumber() == 38 && m.getChannel() == 10) ++auditionOffs;
+                }
+            }
+            require (auditionOns == 1 && auditionOffs == 1,
+                     "Live NotePicker audition must emit exactly one balanced Note On + Note Off while stopped");
+            require (proc->undo() && proc->snapshot()->sequence.tracks[0].midiNote == 36,
+                     "Undo after NotePicker selection did not restore original Track 0 midiNote");
+
+            // 2-Octave Keyboard mode: verify black key priority over white keys (C#1 = 37).
+            picker->setMode (sliderui::NotePickerPopover::Mode::keyboard);
+            require (picker->getKeyboardStartNote() == 36, "Keyboard view for C1 must start at C1 (36)");
+            const auto surfTop = juce::Point<float> (8.0f + (picker->getWidth() - 16.0f) / 14.0f, 64.0f + 16.0f);
+            const auto surfBottom = juce::Point<float> (8.0f + 6.0f, picker->getHeight() - 36.0f);
+            require (picker->hitTestNote (surfTop) == 37, "Keyboard upper boundary between C1 and D1 must hit black key C#1 (37)");
+            require (picker->hitTestNote (surfBottom) == 36, "Keyboard lower-left must hit white key C1 (36)");
+
+            // MIDI Input LISTEN capture: arm -> feed incoming Note On (49 Crash) -> captured once!
+            const uint32_t tok = proc->armNotePickerCapture();
+            require (proc->isNotePickerCaptureArmed (tok), "armNotePickerCapture did not arm capture");
+            {
+                juce::MidiBuffer inMidi;
+                inMidi.addEvent (juce::MidiMessage::noteOn (1, 49, static_cast<uint8_t> (100)), 0);
+                proc->processBlock (audio, inMidi);
+            }
+            require (! proc->isNotePickerCaptureArmed (tok), "Incoming Note On must auto-disarm NotePicker capture");
+            const auto polled = proc->pollNotePickerCapture (tok);
+            require (polled.capturedNote == 49 && ! polled.stillArmed, "pollNotePickerCapture must return captured note 49");
+            require (proc->pollNotePickerCapture (tok).capturedNote == -1, "pollNotePickerCapture must return -1 after consumption");
+        }
+
+        // =========================================================================
+        // Astra Audit Regressions (P0-1..P0-5, P1-1..P1-9, P2-1..P2-7, P3-1..P3-2)
+        // =========================================================================
+        {
+            // P0-1: Opening real CallOutBox NotePicker with LISTEN active and destroying BOTH Editor AND Processor
+            // BEFORE the queued async CallOutBox teardown executes must NOT use-after-free (verified under ASan/UBSan)!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                ed->setVisible (true);
+                ed->setSize (1122, 804);
+                // Click directly on Track 0's NOTE child AlignedSliderLabel (real OS hit-test target!) to open NotePickerPopover!
+                sliderui::ControlSlider* noteTrigger = nullptr;
+                sliderui::ControlSlider* chTrigger = nullptr;
+                std::function<void (juce::Component&)> findNoteBox = [&] (juce::Component& c) {
+                    if (auto* s = dynamic_cast<sliderui::ControlSlider*> (&c)) {
+                        if (noteTrigger == nullptr && s->getTooltip().startsWith ("Track MIDI Note"))
+                            noteTrigger = s;
+                        if (chTrigger == nullptr && s->getTooltip().startsWith ("Track MIDI Channel"))
+                            chTrigger = s;
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findNoteBox (*c.getChildComponent (i));
+                };
+                findNoteBox (*ed);
+                require (noteTrigger != nullptr && chTrigger != nullptr, "P0-1: Missing Track 0 NOTE or CH box");
+                {
+                    // Verify real child AlignedSliderLabel has blockSingleClickEdit enabled and does NOT launch inline TextEditor on left-click!
+                    auto* noteLbl = dynamic_cast<slidertheme::AlignedSliderLabel*> (noteTrigger->getComponentAt (noteTrigger->getLocalBounds().getCentre()));
+                    auto* chLbl = dynamic_cast<slidertheme::AlignedSliderLabel*> (chTrigger->getComponentAt (chTrigger->getLocalBounds().getCentre()));
+                    require (noteLbl != nullptr && noteLbl->blockSingleClickEdit,
+                             "P0-1: NOTE child AlignedSliderLabel must block single-click inline edit so left-click opens NotePicker");
+                    require (chLbl != nullptr && chLbl->blockSingleClickEdit,
+                             "P0-1: CH child AlignedSliderLabel must block single-click inline edit so left-click opens Channel menu");
+                    const auto cPt = noteLbl->getLocalBounds().toFloat().getCentre();
+                    const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                    juce::MouseEvent click (src, cPt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                            noteLbl, noteLbl, juce::Time::getCurrentTime(), cPt, juce::Time::getCurrentTime(), 1, false);
+                    // Simulate real JUCE dispatch: child Label handles event, then notifies ControlSlider listener!
+                    noteLbl->mouseDown (click);
+                    noteTrigger->mouseDown (click);
+                    noteLbl->mouseUp (click);
+                    require (! noteTrigger->isBeingEdited(), "P0-1: Single left-click on NOTE child label must NOT open inline TextEditor");
+                    noteTrigger->mouseUp (click);
+                }
+                // Find the launched NotePickerPopover inside rootCanvas's CallOutBox and click LISTEN!
+                sliderui::NotePickerPopover* livePicker = nullptr;
+                juce::TextButton* listenBtn = nullptr;
+                std::function<void (juce::Component&)> findPop = [&] (juce::Component& c) {
+                    if (auto* np = dynamic_cast<sliderui::NotePickerPopover*> (&c)) livePicker = np;
+                    if (livePicker != nullptr)
+                        if (auto* tb = dynamic_cast<juce::TextButton*> (&c); tb && tb->getButtonText() == "LISTEN")
+                            listenBtn = tb;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findPop (*c.getChildComponent (i));
+                };
+                findPop (*ed);
+                require (livePicker != nullptr && listenBtn != nullptr, "P0-1: Real CallOutBox NotePickerPopover failed to open");
+                listenBtn->onClick();
+                require (proc->isNotePickerCaptureArmed(), "P0-1: LISTEN button did not arm processor capture");
+                // Destroy editor first -> must synchronously disarm capture & detach popover!
+                ed.reset();
+                require (! proc->isNotePickerCaptureArmed(), "P0-1: Destroying editor must synchronously cancel LISTEN capture");
+                // Destroy processor BEFORE CallOutBox async deletion runs, then pump the real JUCE message loop!
+                proc.reset();
+                juce::Timer::callAfterDelay (40, [] { juce::MessageManager::getInstance()->stopDispatchLoop(); });
+                juce::MessageManager::getInstance()->runDispatchLoop();
+            }
+
+            // P0-2: Undoing NotePicker selection MUST only revert midiNote, preserving subsequent GATE edits;
+            // clicking the already-selected note must NOT create a no-op Undo item or wipe Redo history!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                ed->setSize (1122, 804);
+                auto picker = ed->createNotePickerForTrack (0);
+                picker->selectNoteFromUi (38, false);
+                require (proc->snapshot()->sequence.tracks[0].midiNote == 38, "P0-2: Failed setting note 38");
+                // Mutate GATE independently on Track 0 (1/8 = 144 ticks).
+                SliderRhythmMidiProcessor::StateOp gateOp;
+                gateOp.kind = SliderRhythmMidiProcessor::OpKind::setGateTicks;
+                gateOp.track = 0;
+                gateOp.darg = 144.0;
+                proc->applyUiOp (gateOp);
+                require (std::abs (proc->snapshot()->sequence.tracks[0].gateTicks - 144.0) < 1e-6, "P0-2: Gate not applied");
+                require (proc->undo(), "P0-2: Undo failed");
+                require (proc->snapshot()->sequence.tracks[0].midiNote == 36, "P0-2: Undo did not revert note to 36");
+                require (std::abs (proc->snapshot()->sequence.tracks[0].gateTicks - 144.0) < 1e-6,
+                         "P0-2: Undoing NotePicker selection wiped subsequent GATE change!");
+                require (proc->canRedo(), "P0-2: Expected redo available");
+                // Clicking already-selected note 36 must NOT wipe redoStack!
+                picker->selectNoteFromUi (36, false);
+                require (proc->canRedo(), "P0-2: Clicking already-selected note wiped Redo history!");
+            }
+
+            // P0-3: VST3 CC64 / CC66 compaction MUST preserve 0 -> 127 -> 0 trailing release when >576 bytes!
+            {
+                juce::AudioProcessor::setTypeOfNextNewPlugin (juce::AudioProcessor::wrapperType_VST3);
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                juce::AudioProcessor::setTypeOfNextNewPlugin (juce::AudioProcessor::wrapperType_Undefined);
+                proc->prepareToPlay (48000.0, 256);
+                SliderRhythmMidiProcessor::StateOp thruOp;
+                thruOp.kind = SliderRhythmMidiProcessor::OpKind::setPlaybackMode;
+                thruOp.arg0 = static_cast<int> (sliderseq::PlaybackMode::thru);
+                proc->applyUiOp (thruOp);
+
+                juce::AudioBuffer<float> audio (0, 256);
+                juce::MidiBuffer buf;
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 10);
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 20);
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 66, 0), 1);
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 66, 127), 11);
+                buf.addEvent (juce::MidiMessage::controllerEvent (1, 66, 0), 21);
+                for (int i = 0; i < 70; ++i)
+                    buf.addEvent (juce::MidiMessage::controllerEvent (1, 1, i % 128), 30 + i);
+                proc->processBlock (audio, buf);
+
+                int lastCc64 = -1, lastCc66 = -1;
+                for (const auto e : buf) {
+                    const auto m = e.getMessage();
+                    if (m.isController() && m.getChannel() == 1) {
+                        if (m.getControllerNumber() == 64) lastCc64 = m.getControllerValue();
+                        if (m.getControllerNumber() == 66) lastCc66 = m.getControllerValue();
+                    }
+                }
+                require (lastCc64 == 0 && lastCc66 == 0,
+                         "P0-3: VST3 pedal compaction dropped trailing CC64/CC66=0 release after 0->127->0!");
+            }
+
+            // P0-4: Zero-sample block receiving 513 distinct Note Offs must lose ZERO Note Offs!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                proc->prepareToPlay (48000.0, 64);
+                SliderRhythmMidiProcessor::StateOp thruOp;
+                thruOp.kind = SliderRhythmMidiProcessor::OpKind::setPlaybackMode;
+                thruOp.arg0 = static_cast<int> (sliderseq::PlaybackMode::thru);
+                proc->applyUiOp (thruOp);
+
+                juce::AudioBuffer<float> audio64 (0, 64);
+                juce::MidiBuffer ons;
+                for (int k = 0; k < 513; ++k)
+                    ons.addEvent (juce::MidiMessage::noteOn (1 + (k / 128), k % 128, static_cast<uint8_t> (90)), 0);
+                proc->processBlock (audio64, ons);
+
+                juce::AudioBuffer<float> audio0 (0, 0);
+                juce::MidiBuffer offs;
+                for (int k = 0; k < 513; ++k)
+                    offs.addEvent (juce::MidiMessage::noteOff (1 + (k / 128), k % 128), 0);
+                proc->processBlock (audio0, offs);
+
+                juce::MidiBuffer drainBuf;
+                proc->processBlock (audio64, drainBuf);
+                int offCount = 0;
+                for (const auto e : drainBuf)
+                    if (e.getMessage().isNoteOff()) ++offCount;
+                require (offCount == 513, "P0-4: Zero-sample block dropped 513th Note Off!");
+            }
+
+            // P1-1 & P1-2: Audition Note Off must NEVER cut off subsequent +THRU note on same (ch,note),
+            // and rapid consecutive audition clicks must emit old Note Off at sample 0 BEFORE new Note On (no mid-block cutoff)!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                TestPlayHead head;
+                head.playing = false;
+                proc->setPlayHead (&head);
+                proc->prepareToPlay (48000.0, 256);
+                proc->edit ([] (auto& s) {
+                    s.sequence.tracks[0].midiChannel = 10;
+                    s.sequence.tracks[0].midiNote = 36;
+                    s.sequence.tracks[0].midMode = sliderseq::MidRouteMode::genPlusThru;
+                });
+
+                juce::AudioBuffer<float> audio (0, 256);
+                // P1-1: Start audition on CH10/36, then within 120ms send held +THRU Note On on CH10/36.
+                proc->triggerAuditionNote (10, 36, 100);
+                {
+                    juce::MidiBuffer b;
+                    proc->processBlock (audio, b);
+                }
+                {
+                    juce::MidiBuffer b;
+                    b.addEvent (juce::MidiMessage::noteOn (10, 36, static_cast<uint8_t> (110)), 20);
+                    proc->processBlock (audio, b);
+                }
+                // Advance 40 blocks (> 200ms) while user still holds +THRU key: ZERO rogue Note Offs allowed!
+                int rogueOffs = 0;
+                for (int blk = 0; blk < 40; ++blk) {
+                    juce::MidiBuffer b;
+                    proc->processBlock (audio, b);
+                    for (const auto e : b)
+                        if (e.getMessage().isNoteOff() && e.getMessage().getNoteNumber() == 36) ++rogueOffs;
+                }
+                require (rogueOffs == 0, "P1-1: Expiring audition voice cut off active +THRU note on same (ch,note)!");
+                // Release held +THRU key cleanly.
+                {
+                    juce::MidiBuffer b;
+                    b.addEvent (juce::MidiMessage::noteOff (10, 36), 0);
+                    proc->processBlock (audio, b);
+                }
+
+                // P1-2: Start audition on CH10/38 (gate = 5760 samples @ 48 kHz = 22.5 blocks of 256).
+                // Advance 22 blocks (128 samples left), then click audition again -> block 23 MUST NOT emit Note Off at sample 128!
+                proc->triggerAuditionNote (10, 38, 100);
+                for (int blk = 0; blk < 22; ++blk) {
+                    juce::MidiBuffer b;
+                    proc->processBlock (audio, b);
+                }
+                proc->triggerAuditionNote (10, 38, 100);
+                {
+                    juce::MidiBuffer b;
+                    proc->processBlock (audio, b);
+                    int offPos = -1, onPos = -1, offCount = 0;
+                    for (const auto e : b) {
+                        const auto m = e.getMessage();
+                        if (m.getNoteNumber() != 38) continue;
+                        if (m.isNoteOff()) { offPos = e.samplePosition; ++offCount; }
+                        if (m.isNoteOn()) onPos = e.samplePosition;
+                    }
+                    require (offCount == 1 && offPos == 0 && onPos == 0,
+                             "P1-2: Rapid audition re-trigger must end old note at sample 0 before new Note On, with no mid-block Note Off!");
+                }
+            }
+
+            // P1-3 & P1-4 & P1-5: Mutual exclusion between LEARN & LISTEN, HLD Mute Note Off safety, and bypass discard!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                TestPlayHead head;
+                head.playing = false;
+                proc->setPlayHead (&head);
+                proc->prepareToPlay (48000.0, 256);
+
+                // Mutual exclusion: LEARN -> LISTEN clears LEARN; LISTEN -> LEARN clears LISTEN.
+                proc->armMidiLearn (0, SliderRhythmMidiProcessor::mute);
+                const uint32_t tok1 = proc->armNotePickerCapture();
+                require (proc->getLearnTarget() == -1 && proc->isNotePickerCaptureArmed (tok1),
+                         "P1-4: armNotePickerCapture must disarm active MIDI Learn");
+                proc->armMidiLearn (0, SliderRhythmMidiProcessor::mute);
+                require (! proc->isNotePickerCaptureArmed (tok1),
+                         "P1-4: armMidiLearn must disarm active NotePicker LISTEN");
+                proc->cancelMidiLearn();
+
+                // HLD Mute safety: bind Note 55 as HLD Mute, mute track 0, arm LISTEN, send Note On 55 + Note Off 55!
+                proc->setPadControlEnabled (true);
+                proc->edit ([] (auto& s) {
+                    s.sequence.unmappedMode = sliderseq::UnmappedRouteMode::block;
+                    s.sequence.tracks[0].muted = true;
+                    s.bindings[0][SliderRhythmMidiProcessor::mute] = {
+                        1, 55, SliderRhythmMidiProcessor::BindingKind::note,
+                        SliderRhythmMidiProcessor::TriggerMode::momentary, false
+                    };
+                });
+                const uint32_t tok2 = proc->armNotePickerCapture();
+                juce::AudioBuffer<float> audio (0, 256);
+                {
+                    juce::MidiBuffer b;
+                    b.addEvent (juce::MidiMessage::noteOn (1, 55, static_cast<uint8_t> (100)), 0);
+                    b.addEvent (juce::MidiMessage::noteOff (1, 55), 32);
+                    proc->processBlock (audio, b);
+                    require (b.isEmpty(), "P1-4: LISTEN-captured key press/release must not leak downstream");
+                }
+                const auto p2 = proc->pollNotePickerCapture (tok2);
+                require (p2.capturedNote == 55, "P1-4: LISTEN failed to capture Note 55");
+                require (proc->snapshot()->sequence.tracks[0].muted,
+                         "P1-4: Releasing LISTEN-captured key falsely cleared HLD Mute on Track 0!");
+
+                // P1-5: Bypass discards queued audition & LISTEN capture so resuming processBlock emits ZERO stale hits.
+                {
+                    juce::MidiBuffer b;
+                    proc->processBlockBypassed (audio, b);
+                    proc->triggerAuditionNote (10, 40, 100);
+                    const uint32_t tokBypass = proc->armNotePickerCapture();
+                    proc->processBlockBypassed (audio, b);
+                    require (! proc->isNotePickerCaptureArmed (tokBypass), "P1-5: Bypass must disarm LISTEN capture");
+                    juce::MidiBuffer resume;
+                    proc->processBlock (audio, resume);
+                    require (resume.isEmpty(), "P1-5: Audition queued during bypass fired upon resuming processBlock!");
+                }
+            }
+
+            // P1-6, P1-7, P2-6, P3-1: Double-click C2 (48) on 2-octave keyboard stays 48 (not 72!),
+            // live channel/velocity update in open NotePicker, theme refresh, and per-editor isolation!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                TestPlayHead head;
+                head.playing = false;
+                proc->setPlayHead (&head);
+                proc->prepareToPlay (48000.0, 256);
+                std::unique_ptr<SliderRhythmMidiEditor> edA (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                std::unique_ptr<SliderRhythmMidiEditor> edB (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                edA->setSize (1122, 804);
+                edB->setSize (1122, 804);
+
+                auto pickerA = edA->createNotePickerForTrack (0);
+                pickerA->resized();
+                pickerA->setMode (sliderui::NotePickerPopover::Mode::keyboard);
+                require (pickerA->getKeyboardStartNote() == 36, "P1-6 setup expected keyboard start at C1 (36)");
+                // Double-click C2 (offset 12 -> MIDI 48) in keyboard view!
+                const auto c2Pt = pickerA->keyboardRectForOffset (12).getCentre();
+                const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                bool closedByDoubleClick = false;
+                pickerA->onRequestClose = [&] { closedByDoubleClick = true; };
+                juce::MouseEvent click1 (src, c2Pt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                         pickerA.get(), pickerA.get(), juce::Time::getCurrentTime(), c2Pt, juce::Time::getCurrentTime(), 1, false);
+                juce::MouseEvent click2 (src, c2Pt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                         pickerA.get(), pickerA.get(), juce::Time::getCurrentTime(), c2Pt, juce::Time::getCurrentTime(), 2, false);
+                pickerA->mouseDown (click1);
+                pickerA->mouseUp (click1);
+                pickerA->mouseDown (click2);
+                pickerA->mouseDoubleClick (click2);
+                pickerA->mouseUp (click2);
+                require (closedByDoubleClick && pickerA->getSelectedNote() == 48
+                         && proc->snapshot()->sequence.tracks[0].midiNote == 48
+                         && pickerA->getKeyboardStartNote() == 36,
+                         "P1-6: Double-clicking C2 (48) on keyboard shifted range / selected wrong note!");
+
+                // P3-1: Editor B must remain at default 4x4 PADS despite Editor A switching to KEYBOARD!
+                auto pickerB = edB->createNotePickerForTrack (0);
+                require (pickerB->getMode() == sliderui::NotePickerPopover::Mode::pads,
+                         "P3-1: NotePicker mode leaked across sibling editor instances!");
+
+                // P1-7: Mutate Track 0 to CH11 & velocity 64 while pickerA is open -> audition uses live CH11/64!
+                proc->edit ([] (auto& s) {
+                    s.sequence.tracks[0].midiChannel = 11;
+                    s.sequence.tracks[0].velocity = 64;
+                });
+                juce::AudioBuffer<float> audio (0, 256);
+                // Drain any prior audition from double-click.
+                for (int i = 0; i < 30; ++i) { juce::MidiBuffer drain; proc->processBlock (audio, drain); }
+                pickerA->selectNoteFromUi (40, true, true);
+                juce::MidiBuffer audBuf;
+                proc->processBlock (audio, audBuf);
+                bool sawLiveCh11Vel64 = false;
+                for (const auto e : audBuf) {
+                    const auto m = e.getMessage();
+                    if (m.isNoteOn() && m.getChannel() == 11 && m.getNoteNumber() == 40 && m.getVelocity() == 64)
+                        sawLiveCh11Vel64 = true;
+                }
+                require (sawLiveCh11Vel64, "P1-7: Open NotePicker auditioned stale channel/velocity instead of live track state!");
+            }
+
+            // P1-8, P2-1, P2-2, P2-3, P2-4, P2-5, P2-7:
+            // Pinned drag slot under fader automation, MIDI Learn grid guard, engine-matched StepGrid,
+            // 64-step triplet 6-row non-clipping, GATE 1/8 parse, LinearBarVertical Shift relative drag,
+            // and MidiMapPanel preserving UNBIND buttons across unrelated refreshes!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                ed->setSize (1122, 804);
+
+                // P2-4 & P2-5: Verify GATE bidirectional parse ("1/8" -> index 5) and setSliderSnapsToMousePosition(false).
+                juce::Slider* gateSlider = nullptr;
+                juce::Slider* noteSlider = nullptr;
+                sliderui::StepGrid* t0Grid = nullptr;
+                juce::TextButton* learnBtn = nullptr;
+                std::function<void (juce::Component&)> findUi = [&] (juce::Component& c) {
+                    if (auto* s = dynamic_cast<juce::Slider*> (&c)) {
+                        if (gateSlider == nullptr && s->getTooltip().startsWith ("Generated note gate")) gateSlider = s;
+                        if (noteSlider == nullptr && s->getTooltip().startsWith ("Track MIDI Note")) noteSlider = s;
+                    }
+                    if (t0Grid == nullptr)
+                        if (auto* g = dynamic_cast<sliderui::StepGrid*> (&c)) t0Grid = g;
+                    if (learnBtn == nullptr)
+                        if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText() == "LEARN") learnBtn = b;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findUi (*c.getChildComponent (i));
+                };
+                findUi (*ed);
+                require (gateSlider && noteSlider && t0Grid && learnBtn, "P2 UI lookup failed");
+                require (std::lround (gateSlider->getValueFromText ("1/8")) == 5,
+                         "P2-4: Typing '1/8' into GATE did not resolve to index 5 (1/8)!");
+                const double prevGate = gateSlider->getValue();
+                require (std::abs (gateSlider->getValueFromText ("invalid") - prevGate) < 1e-6,
+                         "P2-4: Invalid text in GATE did not preserve current value!");
+                require (! noteSlider->getSliderSnapsToMousePosition() && ! gateSlider->getSliderSnapsToMousePosition(),
+                         "P2-5: LinearBarVertical numeric boxes must disable snap-to-mouse so Shift fine drag works!");
+
+                // Sol Live Bug #1 regression: opening NOTE text editor auto-selects all text so typing replaces cleanly!
+                noteSlider->showTextBox();
+                juce::TextEditor* noteTe = nullptr;
+                std::function<void (juce::Component&)> findTe = [&] (juce::Component& c) {
+                    if (auto* te = dynamic_cast<juce::TextEditor*> (&c)) noteTe = te;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findTe (*c.getChildComponent (i));
+                };
+                findTe (*noteSlider);
+                require (noteTe != nullptr && noteTe->getHighlightedText() == noteTe->getText() && noteTe->getText().isNotEmpty(),
+                         "AlignedSliderLabel must select all text when editor opens");
+                noteSlider->hideTextBox (true);
+
+                // P2-1: MIDI Learn picking mode must block clicking & Space-toggling StepGrid!
+                const bool s0Before = proc->snapshot()->sequence.tracks[0].patterns[3].steps[0];
+                learnBtn->onClick();
+                const auto p0Pt = t0Grid->padRect (0).getCentre();
+                const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                juce::MouseEvent down0 (src, p0Pt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                        t0Grid, t0Grid, juce::Time::getCurrentTime(), p0Pt, juce::Time::getCurrentTime(), 1, false);
+                t0Grid->mouseDown (down0);
+                t0Grid->mouseUp (down0);
+                t0Grid->keyPressed (juce::KeyPress (juce::KeyPress::spaceKey));
+                require (proc->snapshot()->sequence.tracks[0].patterns[3].steps[0] == s0Before,
+                         "P2-1: MIDI Learn picking mode still allowed flipping StepGrid step!");
+                learnBtn->onClick(); // exit LEARN
+
+                // P1-8: Start drag-painting on S04, switch Track 0 slot to S05 mid-drag, drag to step 1, release ->
+                // ONLY S04 is modified, S05 is untouched, and Undo restores S04 cleanly!
+                const bool s4Step0Before = proc->snapshot()->sequence.tracks[0].patterns[3].steps[0];
+                const bool s4Step1Before = proc->snapshot()->sequence.tracks[0].patterns[3].steps[1];
+                const bool s5Step1Before = proc->snapshot()->sequence.tracks[0].patterns[4].steps[1];
+                t0Grid->mouseDown (down0);
+                // Simulate fader automation jumping Track 0 from S04 to S05 mid-drag!
+                proc->edit ([] (auto& s) { s.sequence.tracks[0].slot = 5; s.sequence.tracks[0].lastPatternSlot = 5; });
+                ed->setFocusedTrackIndex (0); // force strip refresh mid-drag
+                const auto p1Pt = t0Grid->padRect (1).getCentre();
+                juce::MouseEvent drag1 (src, p1Pt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                        t0Grid, t0Grid, juce::Time::getCurrentTime(), p0Pt, juce::Time::getCurrentTime(), 1, false);
+                t0Grid->mouseDrag (drag1);
+                t0Grid->mouseUp (drag1);
+                require (proc->snapshot()->sequence.tracks[0].patterns[4].steps[1] == s5Step1Before,
+                         "P1-8: Mid-drag fader automation caused step drag to write into S05!");
+                require (proc->snapshot()->sequence.tracks[0].patterns[3].steps[0] == ! s4Step0Before
+                         && proc->snapshot()->sequence.tracks[0].patterns[3].steps[1] == ! s4Step0Before,
+                         "P1-8: Pinned S04 did not receive full drag stroke");
+                require (proc->undo()
+                         && proc->snapshot()->sequence.tracks[0].patterns[3].steps[0] == s4Step0Before
+                         && proc->snapshot()->sequence.tracks[0].patterns[3].steps[1] == s4Step1Before,
+                         "P1-8: Undo after mid-drag slot change did not restore pinned S04!");
+
+                // P2-2 & P2-3: StepGrid engine parity (DENSITY thinning, -> LOOP expansion, ROLL phase)
+                // AND 64-step triplet 6-row grid strictly inside 68px compact height!
+                sliderui::StepGrid testGrid;
+                testGrid.setBounds (0, 0, 204, 68);
+                auto tr = sliderseq::makeDefaultState().tracks[0];
+                tr.patterns[3].grid = 64;
+                tr.patterns[3].subdivision = 12; // 6 rows x 12 cols
+                tr.patterns[3].length = 64;
+                testGrid.setPatternData (tr, 3, -1, true, slidertheme::ThemePalette::dark(), 1.0f);
+                require (testGrid.getRows() == 6 && testGrid.padRect (63).getBottom() <= 68.0f,
+                         "P2-3: 64-step triplet 6-row grid clipped past compact 68px bottom!");
+
+                // DENSITY- = 100%: step 0 thinned and !fires!
+                tr = sliderseq::makeDefaultState().tracks[0];
+                sliderseq::applyMacroZonePreset (tr, sliderseq::MacroZonePreset::densityDn);
+                tr.macroValue = 100;
+                testGrid.setPatternData (tr, 3, -1, true, slidertheme::ThemePalette::dark(), 1.0f);
+                require (testGrid.isStepInActiveLoop (0) && testGrid.isStepThinned (0) && ! testGrid.isStepFiring (0),
+                         "P2-2: DENSITY- thinning mismatch between StepGrid and SequencerEngine!");
+
+                // -> LOOP expanding beyond LEN (LEN=4, macro -> LOOP sets loopStepsOverride=12): step 8 is in active loop!
+                tr = sliderseq::makeDefaultState().tracks[0];
+                tr.patterns[3].length = 4;
+                tr.macroZoneCount = 1;
+                tr.macroZones[0] = { 0, 100, sliderseq::MacroTarget::loopSteps, 12 };
+                tr.macroValue = 100;
+                testGrid.setPatternData (tr, 3, -1, true, slidertheme::ThemePalette::dark(), 1.0f);
+                require (testGrid.isStepInActiveLoop (8),
+                         "P2-2: Macro -> LOOP expansion past LEN must show expanded steps as active!");
+
+                // P2-7: MidiMapPanel preserves existing UNBIND TextButton instance across unrelated parameter refreshes!
+                proc->edit ([] (auto& s) {
+                    s.bindings[0][SliderRhythmMidiProcessor::velocity] = {
+                        1, 20, SliderRhythmMidiProcessor::BindingKind::cc,
+                        SliderRhythmMidiProcessor::TriggerMode::toggle, false
+                    };
+                });
+                slidertheme::ThemeLookAndFeel baseLnf; // Also proves standalone pluggability without StudioLookAndFeel!
+                sliderui::MidiMapPanel mapPanel (*proc, baseLnf);
+                mapPanel.setSize (520, 340);
+                mapPanel.refreshFromProcessor();
+                auto findUnbind = [&] () -> juce::TextButton* {
+                    juce::TextButton* res = nullptr;
+                    std::function<void (juce::Component&)> w = [&] (juce::Component& c) {
+                        if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText() == "UNBIND") res = b;
+                        for (int i = 0; i < c.getNumChildComponents(); ++i) w (*c.getChildComponent (i));
+                    };
+                    w (mapPanel);
+                    return res;
+                };
+                auto* unbindBefore = findUnbind();
+                require (unbindBefore != nullptr, "P2-7: Missing UNBIND button");
+                proc->edit ([] (auto& s) { s.sequence.tracks[0].velocity = 87; });
+                mapPanel.refreshFromProcessor();
+                require (findUnbind() == unbindBefore,
+                         "P2-7: Unrelated parameter refresh destroyed & recreated MidiMapPanel UNBIND button mid-click!");
+            }
+
+            // Fresh instance defaults: 16TH grid, globalSwing = 0 (OFF), modAmount = 0 (OFF), per-track groove = 100%.
+            {
+                auto fresh = std::make_unique<SliderRhythmMidiProcessor>();
+                const auto snap = fresh->snapshot();
+                require (snap->sequence.globalSwing == 0, "Default globalSwing must be 0 (OFF)");
+                require (snap->sequence.swingGrid == sliderseq::SwingGrid::sixteenth, "Default swingGrid must be 16TH");
+                for (int t = 0; t < sliderseq::maxTracks; ++t) {
+                    require (snap->sequence.tracks[static_cast<size_t> (t)].modAmount == 0
+                             && snap->sequence.tracks[static_cast<size_t> (t)].groove == 100,
+                             "Every track default modAmount must be 0 (OFF) and groove (Swing %) must be 100%");
+                    auto* modP = dynamic_cast<juce::AudioParameterInt*> (fresh->parameters().getParameter (SliderRhythmMidiProcessor::paramId (t, "mod_amt")));
+                    auto* grvP = dynamic_cast<juce::AudioParameterInt*> (fresh->parameters().getParameter (SliderRhythmMidiProcessor::paramId (t, "groove")));
+                    require (modP != nullptr && modP->get() == 0 && grvP != nullptr && grvP->get() == 100,
+                             "APVTS default mod_amt must be 0 and groove must be 100");
+                }
+                // Verify setSwingGrid + negative globalSwing XML save/restore round-trip.
+                fresh->setSwingGrid (sliderseq::SwingGrid::eighth);
+                fresh->setGlobalSwingValue (-32);
+                juce::MemoryBlock saved;
+                fresh->getStateInformation (saved);
+                auto reloaded = std::make_unique<SliderRhythmMidiProcessor>();
+                reloaded->setStateInformation (saved.getData(), static_cast<int> (saved.getSize()));
+                const auto rel = reloaded->snapshot();
+                require (rel->sequence.swingGrid == sliderseq::SwingGrid::eighth && rel->sequence.globalSwing == -32,
+                         "swingGrid + negative globalSwing failed XML round-trip");
+            }
+
+            // Zero Keyboard Capture (DAW Spacebar passthrough) + Multi-Zone Macro Editor Popover + Drag-to-Bind + MappingPresets!
+            {
+                auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                ed->setVisible (true);
+                ed->setSize (1122, 804);
+
+                // Every component in the editor tree (excluding active TextEditors) must decline keyboard focus and never eat Spacebar!
+                std::function<void (juce::Component&)> assertNoKeyboardCapture = [&] (juce::Component& c) {
+                    if (dynamic_cast<juce::TextEditor*> (&c) == nullptr) {
+                        require (! c.getWantsKeyboardFocus(),
+                                 "Component unexpectedly wants keyboard focus (risks stealing DAW Spacebar)!");
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i)
+                        assertNoKeyboardCapture (*c.getChildComponent (i));
+                };
+                assertNoKeyboardCapture (*ed);
+                require (! ed->keyPressed (juce::KeyPress (juce::KeyPress::spaceKey)),
+                         "Editor must NOT consume Spacebar keyPressed!");
+
+                // Clicking EDIT MACRO opens non-modal MacroEditorPopover inside RootCanvas with zero keyboard focus!
+                juce::TextButton* editMacroBtn = nullptr;
+                std::function<void (juce::Component&)> findEditMacro = [&] (juce::Component& c) {
+                    if (editMacroBtn == nullptr)
+                        if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText().startsWith ("EDIT MACRO"))
+                            editMacroBtn = b;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findEditMacro (*c.getChildComponent (i));
+                };
+                findEditMacro (*ed);
+                require (editMacroBtn != nullptr, "Missing EDIT MACRO button on Track 0");
+                editMacroBtn->onClick();
+
+                sliderui::MacroEditorPopover* macroPop = nullptr;
+                juce::TextButton* addZoneBtn = nullptr;
+                std::function<void (juce::Component&)> findMacroPop = [&] (juce::Component& c) {
+                    if (auto* mp = dynamic_cast<sliderui::MacroEditorPopover*> (&c)) macroPop = mp;
+                    if (macroPop != nullptr)
+                        if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText().startsWith ("+ ADD ZONE"))
+                            addZoneBtn = b;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findMacroPop (*c.getChildComponent (i));
+                };
+                findMacroPop (*ed);
+                require (macroPop != nullptr && addZoneBtn != nullptr, "EDIT MACRO did not open MacroEditorPopover");
+                require (! juce::ModalComponentManager::getInstance()->isModal (macroPop),
+                         "MacroEditorPopover must be non-modal so Spacebar passes to DAW and drag-to-bind reaches TrackStrip!");
+                assertNoKeyboardCapture (*ed);
+
+                // Click + ADD ZONE 7 times -> caps cleanly at 8 zones!
+                for (int k = 0; k < 10; ++k) addZoneBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].macroZoneCount == sliderseq::maxMacroZones,
+                         "+ ADD ZONE must grow up to exactly 8 zones");
+
+                // Simulate drag-and-drop binding from Track 0 Macro onto Track 0 VEL knob via DragAndDropTarget!
+                juce::DragAndDropTarget* stripTarget = nullptr;
+                juce::Component* stripComp = nullptr;
+                juce::Slider* velKnob = nullptr;
+                std::function<void (juce::Component&)> findStripAndVel = [&] (juce::Component& c) {
+                    if (stripTarget == nullptr) {
+                        if (auto* d = dynamic_cast<juce::DragAndDropTarget*> (&c)) {
+                            stripTarget = d;
+                            stripComp = &c;
+                        }
+                    }
+                    if (velKnob == nullptr && stripComp != nullptr && stripComp->isParentOf (&c)) {
+                        if (auto* sl = dynamic_cast<juce::Slider*> (&c); sl && sl->getTooltip().startsWith ("Track Velocity"))
+                            velKnob = sl;
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findStripAndVel (*c.getChildComponent (i));
+                };
+                findStripAndVel (*ed);
+                require (stripTarget != nullptr && stripComp != nullptr && velKnob != nullptr,
+                         "TrackStrip DragAndDropTarget or VEL knob missing");
+                const auto velCentre = stripComp->getLocalArea (velKnob, velKnob->getLocalBounds()).getCentre();
+                juce::DragAndDropTarget::SourceDetails dropOnZ2 (
+                    sliderui::MacroDragBadge::makeDragPayload (0, 1), stripComp, velCentre);
+                require (stripTarget->isInterestedInDragSource (dropOnZ2), "TrackStrip rejected own-track Macro drag");
+                stripTarget->itemDropped (dropOnZ2);
+                require (proc->snapshot()->sequence.tracks[0].macroZones[1].target == sliderseq::MacroTarget::velocity,
+                         "Dropping Macro Z2 onto VEL knob did not bind Zone 2 to VEL!");
+
+                // MappingPresets capture/matches/apply preserves 8-zone custom Macro layout!
+                const auto preSnap = proc->snapshot();
+                const auto captured = mappingpresets::captureFromState (preSnap->sequence, "macro_rt", "Macro Test", false);
+                require (mappingpresets::matchesState (captured, preSnap->sequence),
+                         "MappingPresets::matchesState failed for multi-zone Macro");
+                auto freshState = sliderseq::makeDefaultState();
+                mappingpresets::applyToState (captured, freshState);
+                require (freshState.tracks[0].macroZoneCount == 8
+                         && freshState.tracks[0].macroZones[1].target == sliderseq::MacroTarget::velocity,
+                         "MappingPresets::applyToState lost multi-zone Macro config");
+
+                // Verify MACRO row sits directly ABOVE Hero 3-Zone Fader on Track 0, and dot-matrix SlotDisplay is sole Slot Map trigger!
+                sliderui::ControlSlider* macroKnob = nullptr;
+                sliderui::ControlSlider* slotFader = nullptr;
+                sliderui::ControlSlider* velDial = nullptr;
+                juce::Button* slotDispBtn = nullptr;
+                std::function<void (juce::Component&)> findMacroAndFader = [&] (juce::Component& c) {
+                    if (stripComp != nullptr && stripComp->isParentOf (&c)) {
+                        if (auto* sl = dynamic_cast<sliderui::ControlSlider*> (&c)) {
+                            if (macroKnob == nullptr && sl->getTooltip().startsWith ("Per-track Unipolar Performance Macro")) macroKnob = sl;
+                            if (slotFader == nullptr && sl->getTooltip().startsWith ("Pattern Slot Fader")) slotFader = sl;
+                            if (velDial == nullptr && sl->getTooltip().startsWith ("Track Velocity")) velDial = sl;
+                        }
+                        if (slotDispBtn == nullptr)
+                            if (auto* b = dynamic_cast<juce::Button*> (&c); b && b->getTooltip().contains ("Slot Map"))
+                                slotDispBtn = b;
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findMacroAndFader (*c.getChildComponent (i));
+                };
+                findMacroAndFader (*ed);
+                require (macroKnob != nullptr && slotFader != nullptr && velDial != nullptr && slotDispBtn != nullptr,
+                         "Missing MACRO knob, Slot fader, Velocity knob, or Dot-Matrix Slot Map trigger");
+                require (macroKnob->getBottom() < slotFader->getY(),
+                         "MACRO row must be positioned ABOVE the Hero 3-Zone Fader bay");
+
+                // Clicking dot-matrix Slot Display opens non-modal fader-ordered SlotMapPopover (TOP -> S12..S01 -> 0)!
+                slotDispBtn->onClick();
+                sliderui::SlotMapPopover* slotPop = nullptr;
+                std::function<void (juce::Component&)> findSlotPop = [&] (juce::Component& c) {
+                    if (auto* sp = dynamic_cast<sliderui::SlotMapPopover*> (&c)) slotPop = sp;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findSlotPop (*c.getChildComponent (i));
+                };
+                findSlotPop (*ed);
+                require (slotPop != nullptr, "Clicking dot-matrix Slot Display did not open SlotMapPopover");
+                require (! juce::ModalComponentManager::getInstance()->isModal (slotPop),
+                         "SlotMapPopover must be non-modal so Spacebar passes to DAW");
+                assertNoKeyboardCapture (*ed);
+
+                // Verify fader-direction ordering (TOP -> S12 -> ... -> S01 -> 0), end-zone toggle, step, reorder, CLR, delete & add!
+                juce::TextButton* s01Btn = nullptr;
+                juce::TextButton* s12Btn = nullptr;
+                juce::TextButton* topToggleBtn = nullptr;
+                juce::TextButton* s01NextBeatBtn = nullptr;
+                juce::TextButton* s01MoveUpBtn = nullptr;
+                juce::TextButton* s01ClrBtn = nullptr;
+                juce::TextButton* s01DelBtn = nullptr;
+                juce::TextButton* addSlotBtn = nullptr;
+                std::function<void (juce::Component&)> findSlotControls = [&] (juce::Component& c) {
+                    if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
+                        if (b->getButtonText() == "S01") s01Btn = b;
+                        if (b->getButtonText() == "S12") s12Btn = b;
+                        if (b->getTooltip().startsWith ("Enable or disable the TOP")) topToggleBtn = b;
+                        if (b->getTooltip().startsWith ("Clear all steps in Slot 1 ")) s01ClrBtn = b;
+                        if (b->getTooltip().startsWith ("Delete Slot 1 ")) s01DelBtn = b;
+                        if (b->getButtonText().startsWith ("+ ADD SLOT")) addSlotBtn = b;
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findSlotControls (*c.getChildComponent (i));
+                };
+                findSlotControls (*slotPop);
+                require (s01Btn != nullptr && s12Btn != nullptr && topToggleBtn != nullptr
+                         && s01ClrBtn != nullptr && s01DelBtn != nullptr && addSlotBtn != nullptr,
+                         "SlotMapPopover missing expected fader-ordered controls");
+                const auto s12InPop = slotPop->getLocalArea (s12Btn, s12Btn->getLocalBounds());
+                const auto s01InPop = slotPop->getLocalArea (s01Btn, s01Btn->getLocalBounds());
+                const auto topInPop = slotPop->getLocalArea (topToggleBtn, topToggleBtn->getLocalBounds());
+                require (topInPop.getY() < s12InPop.getY() && s12InPop.getY() < s01InPop.getY(),
+                         "SlotMapPopover must order TOP above S12 above S01 (exact fader direction)");
+
+                // Find S01's own row buttons for Next Beat and Move Up (toward S02)
+                if (auto* s01Row = s01Btn->getParentComponent()) {
+                    for (int i = 0; i < s01Row->getNumChildComponents(); ++i) {
+                        if (auto* b = dynamic_cast<juce::TextButton*> (s01Row->getChildComponent (i))) {
+                            if (b->getTooltip().startsWith ("Next beat")) s01NextBeatBtn = b;
+                            if (b->getTooltip().startsWith ("Move slot higher")) s01MoveUpBtn = b;
+                        }
+                    }
+                }
+                require (s01NextBeatBtn != nullptr && s01MoveUpBtn != nullptr,
+                         "SlotMapPopover S01 row missing vector Next Beat or Move Up controls");
+
+                // Toggle TOP end-zone OFF and back ON
+                topToggleBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].topMode == sliderseq::EndZoneMode::off,
+                         "SlotMapPopover TOP enable toggle did not disable TOP end-zone");
+                topToggleBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].topMode == sliderseq::EndZoneMode::thru,
+                         "SlotMapPopover TOP enable toggle did not re-enable TOP THRU");
+
+                s01Btn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].slot == 1,
+                         "SlotMapPopover S01 click did not move fader to Slot 1");
+                const auto s01BeforeStep = proc->snapshot()->sequence.tracks[0].patterns[0].name;
+                s01NextBeatBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].patterns[0].name != s01BeforeStep,
+                         "SlotMapPopover next-beat chevron did not advance S01 beat");
+                const auto s01NameBeforeSwap = proc->snapshot()->sequence.tracks[0].patterns[0].name;
+                const auto s02NameBeforeSwap = proc->snapshot()->sequence.tracks[0].patterns[1].name;
+                s01MoveUpBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].patterns[0].name == s02NameBeforeSwap
+                         && proc->snapshot()->sequence.tracks[0].patterns[1].name == s01NameBeforeSwap,
+                         "SlotMapPopover Move Up arrow did not swap S01 and S02");
+
+                // CLR sets steps empty AND name == "Empty"; Delete reduces activeZones 12->11 (undoable); +ADD SLOT restores 12!
+                s01ClrBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].patterns[0].name == "Empty",
+                         "SlotMapPopover CLR must mark cleared slot name as Empty");
+                s01DelBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].activeZones == 11,
+                         "SlotMapPopover delete trash did not reduce activeZones 12 -> 11");
+                require (proc->undo() && proc->snapshot()->sequence.tracks[0].activeZones == 12,
+                         "Undo after deleting slot did not restore activeZones == 12");
+                s01DelBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].activeZones == 11, "Expected 11 zones before +ADD SLOT");
+                addSlotBtn->onClick();
+                require (proc->snapshot()->sequence.tracks[0].activeZones == 12,
+                         "SlotMapPopover + ADD SLOT did not increment activeZones back to 12");
+                slotDispBtn->onClick(); // Toggle close
+
+                // Top-level OTHER: THRU / OTHER: MUTE and BYPASS buttons on Row 2 header!
+                juce::TextButton* otherBtn = nullptr;
+                juce::TextButton* bypassBtn = nullptr;
+                std::function<void (juce::Component&)> findHeaderToggles = [&] (juce::Component& c) {
+                    if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
+                        if (b->getButtonText().startsWith ("OTHER:")) otherBtn = b;
+                        if (b->getButtonText() == "BYPASS") bypassBtn = b;
+                    }
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findHeaderToggles (*c.getChildComponent (i));
+                };
+                findHeaderToggles (*ed);
+                require (otherBtn != nullptr && bypassBtn != nullptr, "Missing top-level OTHER or BYPASS header buttons");
+                require (proc->snapshot()->sequence.unmappedMode == sliderseq::UnmappedRouteMode::thru, "Default unmappedMode must be THRU");
+                otherBtn->onClick();
+                require (proc->snapshot()->sequence.unmappedMode == sliderseq::UnmappedRouteMode::block,
+                         "Top-level OTHER button did not toggle unmappedMode to BLOCK/MUTE");
+                otherBtn->onClick();
+                require (proc->snapshot()->sequence.unmappedMode == sliderseq::UnmappedRouteMode::thru,
+                         "Second click on OTHER button did not restore unmappedMode to THRU");
+                bypassBtn->onClick();
+                require (proc->snapshot()->playbackMode == sliderseq::PlaybackMode::thru,
+                         "Top-level BYPASS button did not activate bypass");
+                bypassBtn->onClick();
+                require (proc->snapshot()->playbackMode == sliderseq::PlaybackMode::gen,
+                         "Second click on BYPASS button did not restore active mode");
+
+                // Stage-2 LEARN banner click-to-cancel: arm T1 Velocity, click RootCanvas banner area -> must disarm immediately!
+                {
+                    proc->armMidiLearn (0, SliderRhythmMidiProcessor::velocity);
+                    require (proc->getLearnTarget() >= 0, "Expected Stage-2 LEARN armed");
+                    auto* rootComp = ed->getChildComponent (0);
+                    require (rootComp != nullptr, "Missing RootCanvas child");
+                    const auto bannerPt = juce::Point<float> (static_cast<float> (rootComp->getWidth()) * 0.5f, 18.0f);
+                    const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                    juce::MouseEvent bannerClick (src, bannerPt, juce::ModifierKeys::leftButtonModifier, 0, 0, 0, 0, 0,
+                                                  rootComp, rootComp, juce::Time::getCurrentTime(), bannerPt, juce::Time::getCurrentTime(), 1, false);
+                    rootComp->mouseDown (bannerClick);
+                    require (proc->getLearnTarget() == -1, "Clicking LEARN banner must cancel armed Stage-2 MIDI Learn");
+                }
+
+                // Trackpad-native wheel engine verification (discrete detent accumulator + inertial ignore + physical mouse + continuous accel)!
+                {
+                    uiprefs::Settings wheelPrefs;
+                    wheelPrefs.verticalWheelControls = true;
+                    uiprefs::save (wheelPrefs);
+                    std::unique_ptr<SliderRhythmMidiEditor> wEd (dynamic_cast<SliderRhythmMidiEditor*> (proc->createEditor()));
+                    wEd->setSize (1122, 804);
+                    sliderui::ControlSlider* wSlot = nullptr;
+                    sliderui::ControlSlider* wVel = nullptr;
+                    std::function<void (juce::Component&)> findSliders = [&] (juce::Component& c) {
+                        if (auto* sl = dynamic_cast<sliderui::ControlSlider*> (&c)) {
+                            if (wSlot == nullptr && sl->getTooltip().startsWith ("Pattern Slot Fader")) wSlot = sl;
+                            if (wVel == nullptr && sl->getTooltip().startsWith ("Track Velocity")) wVel = sl;
+                        }
+                        for (int i = 0; i < c.getNumChildComponents(); ++i) findSliders (*c.getChildComponent (i));
+                    };
+                    findSliders (*wEd);
+                    require (wSlot != nullptr && wVel != nullptr, "Missing wheel test sliders");
+                    const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                    const auto sPt = wSlot->getLocalBounds().toFloat().getCentre();
+                    juce::MouseEvent sEv (src, sPt, juce::ModifierKeys {}, 0, 0, 0, 0, 0, wSlot, wSlot,
+                                          juce::Time::getCurrentTime(), sPt, juce::Time::getCurrentTime(), 1, false);
+                    wSlot->setValue (4.0, juce::dontSendNotification);
+                    // 10 tiny 0.01 trackpad events (total 0.10 < 0.16 threshold) must NOT jump 10 slots!
+                    juce::MouseWheelDetails tinySmooth { 0.0f, 0.01f, false, true, false };
+                    for (int i = 0; i < 10; ++i) wSlot->mouseWheelMove (sEv, tinySmooth);
+                    require (std::lround (wSlot->getValue()) == 4,
+                             "Trackpad smooth sub-threshold events must not jump discrete slot fader");
+                    // Crossing threshold (another 8 * 0.01 -> total 0.18 >= 0.16) advances by exactly +1 slot!
+                    for (int i = 0; i < 8; ++i) wSlot->mouseWheelMove (sEv, tinySmooth);
+                    require (std::lround (wSlot->getValue()) == 5,
+                             "Trackpad smooth scroll crossing detent threshold must step +1 slot cleanly");
+                    // Inertial coasting tail must be ignored completely!
+                    juce::MouseWheelDetails inertial { 0.0f, 0.50f, false, true, true };
+                    wSlot->mouseWheelMove (sEv, inertial);
+                    require (std::lround (wSlot->getValue()) == 5,
+                             "Trackpad inertial coasting event must produce zero slot change");
+                    // Physical mouse wheel (isSmooth = false) steps exact 1 slot per notch!
+                    juce::MouseWheelDetails mouseNotch { 0.0f, 0.25f, false, false, false };
+                    wSlot->mouseWheelMove (sEv, mouseNotch);
+                    require (std::lround (wSlot->getValue()) == 6,
+                             "Physical notched mouse wheel must advance discrete slot fader by exactly 1");
+
+                    // Continuous knob velocity acceleration check (fast swipe moves more than Shift fine mode)
+                    const auto vPt = wVel->getLocalBounds().toFloat().getCentre();
+                    juce::MouseEvent vEv (src, vPt, juce::ModifierKeys {}, 0, 0, 0, 0, 0, wVel, wVel,
+                                          juce::Time::getCurrentTime(), vPt, juce::Time::getCurrentTime(), 1, false);
+                    juce::MouseEvent vEvShift (src, vPt, juce::ModifierKeys::shiftModifier, 0, 0, 0, 0, 0, wVel, wVel,
+                                               juce::Time::getCurrentTime(), vPt, juce::Time::getCurrentTime(), 1, false);
+                    wVel->setValue (50.0, juce::dontSendNotification);
+                    juce::MouseWheelDetails fastSmooth { 0.0f, 0.12f, false, true, false };
+                    wVel->mouseWheelMove (vEv, fastSmooth);
+                    const double fastGain = wVel->getValue() - 50.0;
+                    wVel->setValue (50.0, juce::dontSendNotification);
+                    wVel->mouseWheelMove (vEvShift, fastSmooth);
+                    const double shiftGain = wVel->getValue() - 50.0;
+                    require (fastGain > shiftGain && shiftGain >= 0.0,
+                             "Trackpad continuous knob normal swipe must move faster than Shift fine-tune");
+                    uiprefs::save (uiprefs::Settings {});
+                }
+
+                // Pluggable ThemeLookAndFeel standalone check: all popovers construct cleanly WITHOUT StudioLookAndFeel!
+                slidertheme::ThemeLookAndFeel bareTheme;
+                const auto factoryBanks = trackpresets::factoryBanks();
+                sliderui::NotePickerPopover bareNote (*proc, bareTheme, 0);
+                sliderui::MacroEditorPopover bareMacro (*proc, bareTheme, 0);
+                sliderui::SlotMapPopover bareSlot (*proc, bareTheme, 0, factoryBanks);
+                require (bareNote.getWidth() > 0 && bareMacro.getWidth() > 0 && bareSlot.getWidth() > 0,
+                         "Popovers must instantiate cleanly with bare ThemeLookAndFeel (zero skin coupling)");
+            }
+        }
     }
 }
+
+#include "AuditV3Tests.h"

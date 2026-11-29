@@ -664,12 +664,14 @@ inline DisplayGrid paintDisplayGrid (juce::Graphics& g, juce::Rectangle<int> bou
     return { cols, rows, originX, originY, dotSize };
 }
 
-// Draws a recessed Braun dot-matrix display window (emissive dark LED or reflective light LCD).
+// Draws a recessed dot-matrix display window (emissive dark LED or reflective light LCD).
 inline void paintDisplayPanel (juce::Graphics& g, juce::Rectangle<int> bounds,
                                const Font& font, const juce::String& text,
                                juce::Colour litColour, const DisplayStyle& style,
                                juce::Justification justify = juce::Justification::centred,
                                bool drawBorder = true, float pitch = kDotPitch) {
+    if (bounds.isEmpty() || ! g.clipRegionIntersects (bounds))
+        return;
     const auto [cols, rows, originX, originY, dotSize] =
         paintDisplayGrid (g, bounds, style, drawBorder ? 4 : 2, drawBorder, pitch);
 
@@ -697,6 +699,8 @@ inline void paintSlotDisplayPanel (juce::Graphics& g, juce::Rectangle<int> bound
                                    const juce::String& heroText, const juce::String& subText,
                                    juce::Colour heroColour, juce::Colour subColour,
                                    const DisplayStyle& style, float pitch = kDotPitch) {
+    if (bounds.isEmpty() || ! g.clipRegionIntersects (bounds))
+        return;
     const auto [cols, rows, originX, originY, dotSize] = paintDisplayGrid (g, bounds, style, 6, true, pitch);
 
     // Choose 16x32 when two digits fit cleanly, falling back to 12x24 if matrix is narrower.
@@ -731,5 +735,86 @@ inline void paintSlotDisplayPanel (juce::Graphics& g, juce::Rectangle<int> bound
     g.setColour (subColour);
     g.fillPath (subLit);
 }
+
+// Raster-cached dot-matrix panel avoiding 1,200+ dot path constructions during 60Hz playhead repaints.
+struct CachedPanel {
+    void paint (juce::Graphics& g, juce::Rectangle<int> bounds,
+                const Font& font, const juce::String& text,
+                juce::Colour litColour, const DisplayStyle& style,
+                juce::Justification justify = juce::Justification::centred,
+                bool drawBorder = true, float pitch = kDotPitch) {
+        if (bounds.isEmpty() || ! g.clipRegionIntersects (bounds))
+            return;
+        const float physScale = std::clamp (g.getInternalContext().getPhysicalPixelScaleFactor(), 1.0f, 4.0f);
+        const int pxW = std::max (1, static_cast<int> (std::ceil (bounds.getWidth() * physScale)));
+        const int pxH = std::max (1, static_cast<int> (std::ceil (bounds.getHeight() * physScale)));
+        const bool dirty = ! cache.isValid() || cacheW != bounds.getWidth() || cacheH != bounds.getHeight()
+                        || std::abs (cacheScale - physScale) > 0.01f
+                        || cachedText != text || cachedFontPtr != &font
+                        || cachedHeroCol != litColour || cachedBg != style.bg
+                        || cachedSquare != style.squareDots || cachedBorder != drawBorder
+                        || cachedJustify != justify.getFlags();
+        if (dirty) {
+            cache = juce::Image (juce::Image::ARGB, pxW, pxH, true);
+            juce::Graphics ig (cache);
+            ig.addTransform (juce::AffineTransform::scale (physScale));
+            paintDisplayPanel (ig, { 0, 0, bounds.getWidth(), bounds.getHeight() },
+                               font, text, litColour, style, justify, drawBorder, pitch);
+            cacheW = bounds.getWidth();
+            cacheH = bounds.getHeight();
+            cacheScale = physScale;
+            cachedText = text;
+            cachedFontPtr = &font;
+            cachedHeroCol = litColour;
+            cachedBg = style.bg;
+            cachedSquare = style.squareDots;
+            cachedBorder = drawBorder;
+            cachedJustify = justify.getFlags();
+        }
+        g.drawImage (cache, bounds.toFloat(), juce::RectanglePlacement::stretchToFit);
+    }
+
+    void paintSlot (juce::Graphics& g, juce::Rectangle<int> bounds,
+                    const juce::String& heroText, const juce::String& subText,
+                    juce::Colour heroColour, juce::Colour subColour,
+                    const DisplayStyle& style, float pitch = kDotPitch) {
+        if (bounds.isEmpty() || ! g.clipRegionIntersects (bounds))
+            return;
+        const float physScale = std::clamp (g.getInternalContext().getPhysicalPixelScaleFactor(), 1.0f, 4.0f);
+        const int pxW = std::max (1, static_cast<int> (std::ceil (bounds.getWidth() * physScale)));
+        const int pxH = std::max (1, static_cast<int> (std::ceil (bounds.getHeight() * physScale)));
+        const bool dirty = ! cache.isValid() || cacheW != bounds.getWidth() || cacheH != bounds.getHeight()
+                        || std::abs (cacheScale - physScale) > 0.01f
+                        || cachedText != heroText || cachedSub != subText
+                        || cachedHeroCol != heroColour || cachedSubCol != subColour
+                        || cachedBg != style.bg || cachedSquare != style.squareDots;
+        if (dirty) {
+            cache = juce::Image (juce::Image::ARGB, pxW, pxH, true);
+            juce::Graphics ig (cache);
+            ig.addTransform (juce::AffineTransform::scale (physScale));
+            paintSlotDisplayPanel (ig, { 0, 0, bounds.getWidth(), bounds.getHeight() },
+                                   heroText, subText, heroColour, subColour, style, pitch);
+            cacheW = bounds.getWidth();
+            cacheH = bounds.getHeight();
+            cacheScale = physScale;
+            cachedText = heroText;
+            cachedSub = subText;
+            cachedHeroCol = heroColour;
+            cachedSubCol = subColour;
+            cachedBg = style.bg;
+            cachedSquare = style.squareDots;
+        }
+        g.drawImage (cache, bounds.toFloat(), juce::RectanglePlacement::stretchToFit);
+    }
+
+private:
+    juce::Image cache;
+    int cacheW = 0, cacheH = 0, cachedJustify = 0;
+    float cacheScale = 0.0f;
+    const Font* cachedFontPtr = nullptr;
+    juce::String cachedText, cachedSub;
+    juce::Colour cachedHeroCol, cachedSubCol, cachedBg;
+    bool cachedSquare = false, cachedBorder = true;
+};
 
 } // namespace dotmatrix

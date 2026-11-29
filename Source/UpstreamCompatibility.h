@@ -103,9 +103,20 @@ inline LegacyGrooveMigration migrateLegacyGrooves (const std::array<int, sliders
     for (int i = 0; i < sliderseq::maxTracks; ++i) {
         const int delta = std::clamp (legacyGrooves0To100[static_cast<size_t> (i)], 0, 100) - 50;
         out.signedPerTrackGroove[static_cast<size_t> (i)] = std::clamp (delta * 2, -100, 100);
+        if (delta > 0) sawPos = true;
+        if (delta < 0) sawNeg = true;
         if (i < count) {
-            if (delta > 0) sawPos = true;
-            if (delta < 0) sawNeg = true;
+            if (std::abs (delta) > maxAbsDelta) {
+                maxAbsDelta = std::abs (delta);
+                dominantSigned = delta;
+            }
+        }
+    }
+    // If all visible tracks were straight (50) while hidden saved tracks carried swing,
+    // pick the dominant swing across hidden tracks so expanding trackCount preserves them.
+    if (maxAbsDelta == 0) {
+        for (int i = count; i < sliderseq::maxTracks; ++i) {
+            const int delta = std::clamp (legacyGrooves0To100[static_cast<size_t> (i)], 0, 100) - 50;
             if (std::abs (delta) > maxAbsDelta) {
                 maxAbsDelta = std::abs (delta);
                 dominantSigned = delta;

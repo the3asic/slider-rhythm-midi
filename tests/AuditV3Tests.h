@@ -1,0 +1,768 @@
+#pragma once
+
+// Comprehensive Swarm 1-8 regression suite + v1.0 145-Parameter Freeze Contract.
+// Included at the bottom of tests/MidiLearnTests.cpp so it shares require(), sendCC(), TestPlayHead, and trackMidiBalance().
+
+static void runAuditV3RegressionTests() {
+    // 1. P0 Long SysEx guard (> kMaxSafeMidiMessageBytes = 16384): safely rejected without stalling or leaking in
+    // Active, ALL THRU, and Bypass, while valid <= 16384-byte SysEx & surrounding notes pass intact.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.bpm = 120.0;
+        ph.playing = false;
+        p->setPlayHead (&ph);
+        p->prepareToPlay (48000.0, 256);
+
+        // Keep test packet <= 65520 so JUCE's own test-harness MidiBuffer::addEvent doesn't wrap uint16 before processBlock.
+        std::vector<uint8_t> oversizeSysex (24000u, 0x01u);
+        oversizeSysex.front() = 0xf0u;
+        oversizeSysex.back() = 0xf7u;
+        std::vector<uint8_t> safeSysex (2048u, 0x02u);
+        safeSysex.front() = 0xf0u;
+        safeSysex.back() = 0xf7u;
+        juce::AudioBuffer<float> audio (0, 256);
+
+        for (int pass = 0; pass < 3; ++pass) {
+            if (pass == 1) p->edit ([] (auto& s) { s.playbackMode = sliderseq::PlaybackMode::thru; });
+            else if (pass == 2) p->edit ([] (auto& s) { s.playbackMode = sliderseq::PlaybackMode::gen; });
+            juce::MidiBuffer midi;
+            midi.addEvent (oversizeSysex.data(), static_cast<int> (oversizeSysex.size()), 0);
+            midi.addEvent (safeSysex.data(), static_cast<int> (safeSysex.size()), 5);
+            midi.addEvent (juce::MidiMessage::noteOn (1, 55, static_cast<juce::uint8> (100)), 10);
+            midi.addEvent (juce::MidiMessage::noteOff (1, 55), 20);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (pass == 2) p->processBlockBypassed (audio, midi);
+            else p->processBlock (audio, midi);
+            const double ms = std::chrono::duration<double, std::milli> (std::chrono::steady_clock::now() - t0).count();
+            require (ms < 50.0, "V3-P0: Oversized SysEx caused stall/hang in processBlock");
+            bool sawNote55On = false, sawNote55Off = false, sawSafeSysex = false;
+            for (const auto m : midi) {
+                require (m.numBytes <= SliderRhythmMidiProcessor::kMaxSafeMidiMessageBytes,
+                         "V3-P0: Oversized SysEx leaked past safety guard");
+                if (m.numBytes == 2048 && m.data[0] == 0xf0u) sawSafeSysex = true;
+                if (m.getMessage().getNoteNumber() == 55) {
+                    if (m.getMessage().isNoteOn()) sawNote55On = true;
+                    if (m.getMessage().isNoteOff()) sawNote55Off = true;
+                }
+            }
+            require (sawNote55On && sawNote55Off && sawSafeSysex,
+                     "V3-P0: Valid notes or safe 2 KB SysEx alongside oversized SysEx were lost");
+        }
+    }
+
+    // 2. Swarm 1/8 P0: Multi-slot + LEN-before-GRID hardware CC FIFO overflow (>512 CCs, editor closed) recalls BOTH slots cleanly.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 256);
+        p->edit ([] (auto& s) {
+            s.sequence.trackCount = 1;
+            s.sequence.tracks[0].slot = 4;
+            s.bindings[0][SliderRhythmMidiProcessor::slot] = { 71, 1 };
+            s.bindings[0][SliderRhythmMidiProcessor::grid] = { 72, 1 };
+            s.bindings[0][SliderRhythmMidiProcessor::length] = { 73, 1 };
+            s.bindings[0][SliderRhythmMidiProcessor::velocity] = { 74, 1 };
+        });
+
+        // Edit Slot 4 (grid=32, length=24): grid CC mapping {12, 16, 32, 48, 64} -> index 2 = CC ~64
+        sendCC (*p, 72, 64); // grid -> 32
+        sendCC (*p, 73, static_cast<int> (std::lround (23.0 * 127.0 / 31.0))); // length -> 24
+
+        // Switch to Slot 5 (slot 5 out of 0..13 -> CC ~49) and edit Slot 5 (grid=48, length=37)
+        sendCC (*p, 71, 49);
+        require (p->snapshot()->sequence.tracks[0].slot == 5, "V3-2: Setup CC did not move fader to Slot 5");
+        // Now push 560 velocity CCs WITHOUT opening editor or calling snapshot() so audioToUiFifo overflows!
+        sendCC (*p, 72, 96);  // grid -> 48 on Slot 5
+        sendCC (*p, 73, static_cast<int> (std::lround (36.0 * 127.0 / 47.0))); // length -> 37 on Slot 5
+        for (int i = 0; i < 560; ++i)
+            sendCC (*p, 74, 20 + (i % 90));
+
+        juce::MemoryBlock saved;
+        p->getStateInformation (saved);
+        auto reloaded = std::make_unique<SliderRhythmMidiProcessor>();
+        reloaded->setStateInformation (saved.getData(), static_cast<int> (saved.getSize()));
+        const auto relSnap = reloaded->snapshot();
+        const auto& tr = relSnap->sequence.tracks[0];
+        require (tr.patterns[3].grid == 32 && tr.patterns[3].length == 24,
+                 "V3-2: Multi-slot FIFO overflow lost Slot 4 grid/length edits");
+        require (tr.patterns[4].grid == 48 && tr.patterns[4].length == 37,
+                 "V3-2: Multi-slot FIFO overflow lost Slot 5 grid/length edits");
+    }
+
+    // 3. Swarm 1 P0: Ghost MIDI Learn binding race (learn on audio thread + immediate unrelated edit() rename).
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 256);
+        p->armMidiLearn (1, SliderRhythmMidiProcessor::velocity);
+        sendCC (*p, 88, 64, 1);
+        // Immediately run an unrelated bulk edit before any UI timer drains audioToUiFifo.
+        p->edit ([] (auto& s) { s.sequence.tracks[0].name = "KICK LIVE"; });
+        require (p->snapshot()->bindings[1][SliderRhythmMidiProcessor::velocity].cc == 88,
+                 "V3-3: Unrelated edit() wiped newly learned Track 2 CC 88 binding from snapshot");
+        // Verify audio engine ALSO still responds to CC 88!
+        sendCC (*p, 88, 53, 1);
+        require (p->snapshot()->sequence.tracks[1].velocity == 53,
+                 "V3-3: Unrelated edit() wiped newly learned Track 2 CC 88 binding from audio engine");
+    }
+
+    // 4. Swarm 1 P0: Plugin CC writeback for 40 must NOT overwrite newer hardware CC 60 arriving mid-sync.
+    {
+        struct NewerCcListener final : public juce::AudioProcessorListener {
+            SliderRhythmMidiProcessor& proc;
+            bool armed = false;
+            bool fired = false;
+            explicit NewerCcListener (SliderRhythmMidiProcessor& pr) : proc (pr) {}
+            void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {
+                if (! armed || fired) return;
+                fired = true;
+                sendCC (proc, 75, 60, 1); // Newer hardware CC 60 arrives during plugin writeback of 40!
+            }
+            void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails&) override {}
+        };
+
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 256);
+        p->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::velocity] = { 75, 1 };
+        });
+        sendCC (*p, 75, 40, 1);
+        NewerCcListener listener (*p);
+        p->addListener (&listener);
+        listener.armed = true;
+        p->syncAudioCcToApvts();
+        p->removeListener (&listener);
+        require (listener.fired, "V3-4: Listener did not fire during syncAudioCcToApvts");
+        p->syncAudioCcToApvts();
+        require (p->snapshot()->sequence.tracks[0].velocity == 60,
+                 "V3-4: Stale CC 40 APVTS writeback clobbered newer hardware CC 60");
+    }
+
+    // 5. Swarm 1 P1: VST3 2,048-event budget deduplicates redundant CC64=0 releases so Kick Note Off survives.
+    {
+        juce::MidiBuffer src, dst;
+        for (int i = 0; i < 2048; ++i)
+            src.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), i % 100);
+        src.addEvent (juce::MidiMessage::noteOff (10, 36), 200);
+        SliderRhythmMidiProcessor::compactVst3OutputBuffer (src, dst, 256, 2048);
+        int cc64Count = 0, kickOffCount = 0;
+        for (const auto m : dst) {
+            const auto msg = m.getMessage();
+            if (msg.isController() && msg.getControllerNumber() == 64 && msg.getControllerValue() == 0) ++cc64Count;
+            if (msg.isNoteOff() && msg.getChannel() == 10 && msg.getNoteNumber() == 36) ++kickOffCount;
+        }
+        require (cc64Count == 1 && kickOffCount == 1,
+                 "V3-5: Redundant CC64=0 flood starved expiring Kick Note Off under VST3 2048 budget");
+    }
+
+    // 6. Swarm 2 P0: committedOnsets prevents rate-down beat swallow AND swing-increase duplicate triggers.
+    {
+        // (a) Rate-down 2x -> 1x mid-bar must NOT swallow beat 2 (tick 288)
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.bpm = 120.0;
+        ph.playing = true;
+        p->setPlayHead (&ph);
+        p->prepareToPlay (48000.0, 256);
+        p->edit ([] (auto& s) {
+            s.sequence.trackCount = 1;
+            s.sequence.tracks[0].slot = sliderseq::defaultTrackSlot; // Four on floor: 0, 288, 576, 864
+            s.sequence.tracks[0].rate = 2.0;
+        });
+        const double ppqPerBlock = 256.0 * 120.0 / (60.0 * 48000.0);
+        juce::AudioBuffer<float> audio (0, 256);
+        int beat2Hits = 0;
+        for (int b = 0; b < 120; ++b) {
+            ph.ppq = b * ppqPerBlock;
+            if (ph.ppq >= 0.6 && p->snapshot()->sequence.tracks[0].rate > 1.5)
+                p->setHostParamValue (0, "rate", 2.0f); // Switch 2x -> 1x right before Beat 2 (PPQ 1.0)
+            juce::MidiBuffer midi;
+            p->processBlock (audio, midi);
+            for (const auto m : midi) {
+                if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 36) {
+                    const double hitPpq = ph.ppq + m.samplePosition * (120.0 / (60.0 * 48000.0));
+                    if (std::abs (hitPpq - 1.0) < 0.05) ++beat2Hits;
+                }
+            }
+            if (ph.ppq >= 1.5) break;
+        }
+        require (beat2Hits == 1, "V3-6a: Dropping rate 2x -> 1x mid-bar swallowed Beat 2");
+
+        // (b) Increasing globalSwing 0 -> +80 right after nominal tick 144 fires must NOT double-trigger tick 144!
+        auto pSw = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead phSw;
+        phSw.bpm = 120.0;
+        phSw.playing = true;
+        pSw->setPlayHead (&phSw);
+        pSw->prepareToPlay (48000.0, 256);
+        pSw->edit ([] (auto& s) {
+            s.sequence.trackCount = 1;
+            s.sequence.swingGrid = sliderseq::SwingGrid::eighth;
+            s.sequence.globalSwing = 0;
+            s.sequence.tracks[0].slot = 1;
+            s.sequence.tracks[0].groove = 100;
+            s.sequence.tracks[0].patterns[0] = sliderseq::makePattern ("Off8", 16, { 2 }); // nominal tick 144 = PPQ 0.5
+        });
+        int off8Hits = 0;
+        bool swung = false;
+        for (int b = 0; b < 100; ++b) {
+            phSw.ppq = b * ppqPerBlock;
+            if (! swung && phSw.ppq > 0.52) {
+                swung = true;
+                pSw->setGlobalSwingValue (80);
+            }
+            juce::MidiBuffer midi;
+            pSw->processBlock (audio, midi);
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 36) ++off8Hits;
+            if (phSw.ppq >= 1.2) break;
+        }
+        require (off8Hits == 1, "V3-6b: Increasing globalSwing mid-bar double-triggered an already-played offbeat");
+    }
+
+    // 7. Swarm 2 P0: Buffer-size invariant same-sample GEN+THRU ownership (512-sample vs 160-sample).
+    {
+        auto runSameSample = [] (int blockSize) -> int {
+            auto p = std::make_unique<SliderRhythmMidiProcessor>();
+            TestPlayHead ph;
+            ph.bpm = 120.0;
+            ph.playing = true;
+            p->setPlayHead (&ph);
+            p->prepareToPlay (48000.0, blockSize);
+            p->edit ([] (auto& s) {
+                s.sequence.trackCount = 1;
+                s.sequence.tracks[0].slot = sliderseq::defaultTrackSlot; // Beat 1 at sample 0, Beat 2 at sample 24000
+                s.sequence.tracks[0].midMode = sliderseq::MidRouteMode::genPlusThru;
+                s.sequence.tracks[0].gateTicks = 72.0;
+            });
+            std::map<std::pair<int, int>, int> active;
+            juce::AudioBuffer<float> audio (0, blockSize);
+            int totalOns = 0;
+            for (int cursor = 0; cursor < 30000; cursor += blockSize) {
+                ph.ppq = static_cast<double> (cursor) * 120.0 / (60.0 * 48000.0);
+                juce::MidiBuffer midi;
+                if (cursor <= 24000 && 24000 < cursor + blockSize)
+                    midi.addEvent (juce::MidiMessage::noteOn (10, 36, static_cast<juce::uint8> (115)), 24000 - cursor);
+                if (cursor <= 26000 && 26000 < cursor + blockSize)
+                    midi.addEvent (juce::MidiMessage::noteOff (10, 36), 26000 - cursor);
+                p->processBlock (audio, midi);
+                trackMidiBalance (midi, active);
+                for (const auto m : midi)
+                    if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 36) ++totalOns;
+            }
+            require (active[{ 10, 36 }] == 0, "V3-7: Active voice leaked in same-sample GEN+THRU");
+            return totalOns;
+        };
+        const int ons512 = runSameSample (512);
+        const int ons160 = runSameSample (160);
+        require (ons512 == ons160 && ons512 >= 3, "V3-7: Same-sample GEN+THRU diverged across 512 vs 160 block sizes");
+    }
+
+    // 8. Swarm 2 P1: TOP:THRU -> 0:BLOCK -> TOP:THRU stale Key A release must NOT kill newly held Key B!
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.playing = false;
+        p->setPlayHead (&ph);
+        p->prepareToPlay (48000.0, 256);
+        p->setHostParamValue (0, "slot", 13.0f); // TOP:THRU
+        juce::AudioBuffer<float> audio (0, 256);
+
+        // Press Key A on (Ch 1, Note 36)
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (1, 36, static_cast<juce::uint8> (100)), 0);
+            p->processBlock (audio, m);
+        }
+        // Pull fader to 0:BLOCK -> pre-flushes Key A Note Off and increments suppressedThruReleases[1,36]
+        p->setHostParamValue (0, "slot", 0.0f);
+        {
+            juce::MidiBuffer m;
+            p->processBlock (audio, m);
+            bool sawPreFlush = false;
+            for (const auto e : m)
+                if (e.getMessage().isNoteOff() && e.getMessage().getChannel() == 1 && e.getMessage().getNoteNumber() == 36)
+                    sawPreFlush = true;
+            require (sawPreFlush, "V3-8: Pulling to 0:BLOCK did not pre-flush held Key A");
+        }
+        // Push back to TOP:THRU and press Key B BEFORE Key A's physical release arrives
+        p->setHostParamValue (0, "slot", 13.0f);
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (1, 36, static_cast<juce::uint8> (110)), 0);
+            p->processBlock (audio, m);
+        }
+        // Now Key A's stale Note Off arrives -> must be absorbed, leaving Key B sounding!
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOff (1, 36), 5);
+            p->processBlock (audio, m);
+            bool killedKeyB = false;
+            for (const auto e : m)
+                if (e.getMessage().isNoteOff() && e.getMessage().getChannel() == 1 && e.getMessage().getNoteNumber() == 36)
+                    killedKeyB = true;
+            require (! killedKeyB, "V3-8: Stale Key A release killed newly held Key B after TOP->0->TOP");
+        }
+        // Finally Key B's real Note Off arrives -> must pass through cleanly!
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOff (1, 36), 5);
+            p->processBlock (audio, m);
+            bool sawRealOff = false;
+            for (const auto e : m)
+                if (e.getMessage().isNoteOff() && e.getMessage().getChannel() == 1 && e.getMessage().getNoteNumber() == 36)
+                    sawRealOff = true;
+            require (sawRealOff, "V3-8: Real Key B release was swallowed");
+        }
+    }
+
+    // 9. Swarm 2 P1/P2: Re-Learn while holding HLD Mute, Bypass Toggle edge + non-leaking HLD Note Off, & Zero-sample block capture.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 256);
+        p->setPadControlEnabled (true);
+        p->setNoteLearnEnabled (true);
+        p->setLearnTriggerMode (SliderRhythmMidiProcessor::TriggerMode::momentary);
+        p->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::mute] = {
+                25, 1, SliderRhythmMidiProcessor::BindingKind::note, SliderRhythmMidiProcessor::TriggerMode::momentary, false
+            };
+            s.bindings[1][SliderRhythmMidiProcessor::mute] = {
+                45, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false
+            };
+        });
+        juce::AudioBuffer<float> audio (0, 256);
+
+        // Hold HLD Mute Note 25, then release during Bypass -> unmutes cleanly AND consumed Note Off does NOT leak!
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (1, 25, static_cast<juce::uint8> (100)), 0);
+            p->processBlock (audio, m);
+            require (p->snapshot()->sequence.tracks[0].muted, "V3-9: HLD Mute Note On failed");
+
+            m.clear();
+            m.addEvent (juce::MidiMessage::noteOff (1, 25), 5);
+            p->processBlockBypassed (audio, m);
+            bool leakedHldOff = false;
+            for (const auto e : m)
+                if (e.getMessage().isNoteOff() && e.getMessage().getChannel() == 1 && e.getMessage().getNoteNumber() == 25)
+                    leakedHldOff = true;
+            require (! p->snapshot()->sequence.tracks[0].muted, "V3-9: HLD Mute Note Off during bypass failed to unmute");
+            require (! leakedHldOff, "V3-9: Consumed HLD control Note Off leaked downstream during bypass");
+        }
+
+        // Bypass updates Toggle edge so holding CC45=127 during bypass does not falsely edge-trigger on resume.
+        {
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::controllerEvent (1, 45, 127), 0);
+            p->processBlockBypassed (audio, m);
+            m.clear();
+            m.addEvent (juce::MidiMessage::controllerEvent (1, 45, 127), 0);
+            p->processBlock (audio, m);
+            require (! p->snapshot()->sequence.tracks[1].muted,
+                     "V3-9: CC45 held high across bypass falsely edge-triggered Toggle Mute on resume");
+        }
+
+        // Zero-sample block captures Note Off & CC64=0 release and delivers them on next non-zero block!
+        {
+            p->setHostParamValue (0, "slot", 13.0f); // TOP:THRU
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (1, 36, static_cast<juce::uint8> (100)), 0);
+            m.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 1);
+            p->processBlock (audio, m);
+
+            juce::AudioBuffer<float> zeroAudio (0, 0);
+            juce::MidiBuffer zeroMidi;
+            zeroMidi.addEvent (juce::MidiMessage::noteOff (1, 36), 0);
+            zeroMidi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 0), 0);
+            p->processBlock (zeroAudio, zeroMidi);
+
+            juce::MidiBuffer nextMidi;
+            p->processBlock (audio, nextMidi);
+            bool sawZeroOff = false, sawZeroPedal = false;
+            for (const auto e : nextMidi) {
+                const auto msg = e.getMessage();
+                if (msg.isNoteOff() && msg.getChannel() == 1 && msg.getNoteNumber() == 36) sawZeroOff = true;
+                if (msg.isController() && msg.getControllerNumber() == 64 && msg.getControllerValue() == 0) sawZeroPedal = true;
+            }
+            require (sawZeroOff && sawZeroPedal, "V3-9: Zero-sample callback dropped Note Off / CC64=0 release");
+        }
+    }
+
+    // 10. Swarm 3 P0/P1/P2: Locale immunity, NaN rejection, v4 GEN+THRU clean MappingPreset, corrupt XML rejection,
+    // future v6 preservation, invertSwingSign MappingPreset roundtrip, and nonParameterStateChanged host dirty notification.
+    {
+        // (a) C-locale double parsing rejects NaN/Inf/comma and parses "0.72" even under comma-decimal LC_NUMERIC if available.
+        double parsed = 0.0;
+        require (safeio::parseFiniteDoubleC ("0.72", parsed) && std::abs (parsed - 0.72) < 1e-9,
+                 "V3-10a: parseFiniteDoubleC failed on 0.72");
+        require (! safeio::parseFiniteDoubleC ("NaN", parsed) && ! safeio::parseFiniteDoubleC ("inf", parsed)
+                 && ! safeio::parseFiniteDoubleC ("0,72", parsed),
+                 "V3-10a: parseFiniteDoubleC accepted invalid float string");
+        if (const char* oldLoc = std::setlocale (LC_NUMERIC, nullptr)) {
+            const std::string savedLoc (oldLoc);
+            if (std::setlocale (LC_NUMERIC, "de_DE.UTF-8") != nullptr) {
+                const auto locDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                    .getChildFile ("slider-locale-test-" + juce::Uuid().toString());
+                auto bank = trackpresets::factoryBanks()[0];
+                bank.id.clear();
+                bank.name = "Locale Test";
+                const bool saved = trackpresets::saveUserBank (bank, locDir);
+                const auto loaded = trackpresets::loadUserBanks (locDir);
+                locDir.deleteRecursively();
+                std::setlocale (LC_NUMERIC, savedLoc.c_str());
+                require (saved && loaded.size() == 1
+                         && std::abs (loaded[0].patterns[9].velocityScale - 0.72f) < 1e-4f,
+                         "V3-10a: de_DE.UTF-8 locale broke TrackPresets 0.72 velocityScale roundtrip");
+            }
+        }
+
+        // (b) v4 GEN+THRU project opens clean (MappingPreset matches migrated state, no spurious *)
+        {
+            juce::XmlElement v4 ("SliderRhythmMidi");
+            v4.setAttribute ("version", 4);
+            v4.setAttribute ("trackCount", 4);
+            v4.setAttribute ("playbackMode", static_cast<int> (sliderseq::PlaybackMode::genPlusThru));
+            for (int i = 0; i < 4; ++i) {
+                auto* t = v4.createNewChildElement ("Track");
+                t->setAttribute ("index", i);
+                t->setAttribute ("slot", 1);
+            }
+            juce::MemoryBlock bin;
+            SliderRhythmMidiProcessor::copyXmlToBinary (v4, bin);
+            auto p = std::make_unique<SliderRhythmMidiProcessor>();
+            p->setStateInformation (bin.getData(), static_cast<int> (bin.getSize()));
+            const auto snap = p->snapshot();
+            require (mappingpresets::matchesState (snap->activeMappingPreset, snap->sequence),
+                     "V3-10b: v4 GEN+THRU project showed false dirty (*) MappingPreset on load");
+        }
+
+        // (c) Corrupt XML (version<=0, empty 0 tracks, duplicate track index, NaN rate/gate) rejected/sanitized cleanly.
+        {
+            auto p = std::make_unique<SliderRhythmMidiProcessor>();
+            p->edit ([] (auto& s) { s.sequence.tracks[0].name = "SENTINEL"; s.sequence.tracks[0].midiNote = 49; });
+
+            auto tryLoadXml = [&] (const juce::XmlElement& xml) {
+                juce::MemoryBlock bin;
+                SliderRhythmMidiProcessor::copyXmlToBinary (xml, bin);
+                p->setStateInformation (bin.getData(), static_cast<int> (bin.getSize()));
+            };
+
+            juce::XmlElement badVer ("SliderRhythmMidi");
+            badVer.setAttribute ("version", 0);
+            tryLoadXml (badVer);
+            require (p->snapshot()->sequence.tracks[0].name == "SENTINEL", "V3-10c: version=0 clobbered live state");
+
+            juce::XmlElement emptyRoot ("SliderRhythmMidi");
+            emptyRoot.setAttribute ("version", 5);
+            tryLoadXml (emptyRoot);
+            require (p->snapshot()->sequence.tracks[0].name == "SENTINEL", "V3-10c: Empty 0-track XML clobbered live state");
+
+            juce::XmlElement dupTrack ("SliderRhythmMidi");
+            dupTrack.setAttribute ("version", 5);
+            dupTrack.setAttribute ("trackCount", 2);
+            dupTrack.createNewChildElement ("Track")->setAttribute ("index", 0);
+            dupTrack.createNewChildElement ("Track")->setAttribute ("index", 0);
+            tryLoadXml (dupTrack);
+            require (p->snapshot()->sequence.tracks[0].name == "SENTINEL", "V3-10c: Duplicate Track XML clobbered live state");
+
+            // Valid v5 XML with NaN rate/gateTicks must sanitize to finite defaults (never NaN!).
+            juce::XmlElement nanTrack ("SliderRhythmMidi");
+            nanTrack.setAttribute ("version", 5);
+            nanTrack.setAttribute ("trackCount", 1);
+            auto* nt = nanTrack.createNewChildElement ("Track");
+            nt->setAttribute ("index", 0);
+            nt->setAttribute ("rate", "NaN");
+            nt->setAttribute ("gateTicks", "inf");
+            tryLoadXml (nanTrack);
+            const auto sanSnap = p->snapshot();
+            const auto& san = sanSnap->sequence.tracks[0];
+            require (std::isfinite (san.rate) && san.rate > 0.0 && std::isfinite (san.gateTicks) && san.gateTicks >= 6.0,
+                     "V3-10c: NaN/Inf rate or gateTicks leaked into live track state");
+        }
+
+        // (d) Future v6 XML preserves unknown attributes and unknown child elements across save/reload!
+        {
+            juce::XmlElement futureXml ("SliderRhythmMidi");
+            futureXml.setAttribute ("version", 6);
+            futureXml.setAttribute ("futureFlag", "keep-me-v6");
+            futureXml.setAttribute ("trackCount", 1);
+            futureXml.createNewChildElement ("Track")->setAttribute ("index", 0);
+            auto* futureChild = futureXml.createNewChildElement ("FutureModule");
+            futureChild->setAttribute ("alpha", "42");
+            juce::MemoryBlock bin;
+            SliderRhythmMidiProcessor::copyXmlToBinary (futureXml, bin);
+
+            auto p = std::make_unique<SliderRhythmMidiProcessor>();
+            p->setStateInformation (bin.getData(), static_cast<int> (bin.getSize()));
+            juce::MemoryBlock resaved;
+            p->getStateInformation (resaved);
+            auto parsed = SliderRhythmMidiProcessor::getXmlFromBinary (resaved.getData(), static_cast<int> (resaved.getSize()));
+            require (parsed != nullptr && parsed->getStringAttribute ("futureFlag") == "keep-me-v6",
+                     "V3-10d: Future v6 root attribute was dropped on re-save");
+            auto* fc = parsed->getChildByName ("FutureModule");
+            require (fc != nullptr && fc->getStringAttribute ("alpha") == "42",
+                     "V3-10d: Future v6 child XML element was dropped on re-save");
+        }
+
+        // (e) MappingPreset groove roundtrip + hasDiskConflict detection.
+        {
+            auto st = sliderseq::makeDefaultState();
+            st.tracks[1].groove = 42;
+            const auto mpDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                .getChildFile ("slider-mp-conflict-" + juce::Uuid().toString());
+            auto preset = mappingpresets::captureFromState (st, {}, "Custom Swing Kit", false);
+            require (mappingpresets::saveUserPreset (preset, mpDir), "V3-10e: Save mapping preset failed");
+            require (! mappingpresets::hasDiskConflict (preset), "V3-10e: Freshly saved preset reported false conflict");
+            const auto loaded = mappingpresets::loadUserPresets (mpDir);
+            require (loaded.size() == 1 && loaded[0].tracks[1].groove == 42,
+                     "V3-10e: per-track groove lost in MappingPresets XML roundtrip");
+            // Simulate another instance modifying the preset file on disk.
+            auto modified = loaded[0];
+            modified.tracks[0].midiNote = 35;
+            require (mappingpresets::saveUserPreset (modified, mpDir), "V3-10e: External update save failed");
+            require (mappingpresets::hasDiskConflict (preset), "V3-10e: External disk edit failed to trigger conflict");
+            mpDir.deleteRecursively();
+        }
+
+        // (f) Non-parameter edits fire AudioProcessorListener::audioProcessorChanged(nonParameterStateChanged == true).
+        {
+            struct DirtyListener final : public juce::AudioProcessorListener {
+                int nonParamCount = 0;
+                void audioProcessorParameterChanged (juce::AudioProcessor*, int, float) override {}
+                void audioProcessorChanged (juce::AudioProcessor*, const ChangeDetails& details) override {
+                    if (details.nonParameterStateChanged) ++nonParamCount;
+                }
+            } dl;
+            auto p = std::make_unique<SliderRhythmMidiProcessor>();
+            p->addListener (&dl);
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::setStep;
+            op.track = 0;
+            op.slotIndex = 3;
+            op.arg0 = 2;
+            op.barg = true;
+            p->applyUiOp (op);
+            p->edit ([] (auto& s) { s.sequence.tracks[0].name = "KICK 2"; });
+            p->removeListener (&dl);
+            require (dl.nonParamCount >= 2, "V3-10f: Non-parameter edits did not notify host with nonParameterStateChanged");
+        }
+    }
+
+    // 11. Swarm 4/6 P1: Undo/Redo, Track Reorder/Remove/Duplicate, GestureSafeSliderAttachment mid-drag destroy,
+    // MidiMapPanel PADS vs LEARN NOTES separation, and MIDI Learn concurrent track-shrink UAF safety.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        // Track reorder & remove with chokeMask remapping + Undo/Redo!
+        p->edit ([] (auto& s) {
+            s.sequence.trackCount = 4;
+            s.sequence.tracks[3].chokeMask = static_cast<uint16_t> (1u << 2); // Open HH (3) chokes Closed HH (2)
+        });
+        p->reorderTrack (2, 0); // Closed HH moves 2 -> 0; Open HH stays at 3, chokeMask must update to (1 << 0)!
+        require (p->snapshot()->sequence.tracks[0].name == "CLOSED HH"
+                 && p->snapshot()->sequence.tracks[3].chokeMask == static_cast<uint16_t> (1u << 0),
+                 "V3-11: reorderTrack failed to remap chokeMask");
+        require (p->undo(), "V3-11: Undo reorderTrack failed");
+        require (p->snapshot()->sequence.tracks[2].name == "CLOSED HH"
+                 && p->snapshot()->sequence.tracks[3].chokeMask == static_cast<uint16_t> (1u << 2),
+                 "V3-11: Undo reorderTrack did not restore original track order/chokeMask");
+        require (p->redo(), "V3-11: Redo reorderTrack failed");
+        require (p->snapshot()->sequence.tracks[0].name == "CLOSED HH", "V3-11: Redo reorderTrack failed");
+        p->undo();
+
+        p->duplicateTrackToNew (0);
+        require (p->snapshot()->sequence.trackCount == 5 && p->snapshot()->sequence.tracks[4].name == "KICK",
+                 "V3-11: duplicateTrackToNew failed");
+        p->removeTrackAt (1); // Remove SNARE -> Closed HH moves 2->1, Open HH moves 3->2, chokeMask -> (1<<1)
+        require (p->snapshot()->sequence.trackCount == 4
+                 && p->snapshot()->sequence.tracks[1].name == "CLOSED HH"
+                 && p->snapshot()->sequence.tracks[2].chokeMask == static_cast<uint16_t> (1u << 1),
+                 "V3-11: removeTrackAt failed to shift tracks and remap chokeMask");
+        p->undo();
+        require (p->snapshot()->sequence.trackCount == 5 && p->snapshot()->sequence.tracks[1].name == "SNARE",
+                 "V3-11: Undo removeTrackAt failed");
+
+        // Pad Control OFF suppresses runtime pad firing WITHOUT losing the binding!
+        p->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::mute] = {
+                26, 1, SliderRhythmMidiProcessor::BindingKind::note, SliderRhythmMidiProcessor::TriggerMode::toggle, false
+            };
+        });
+        p->setPadControlEnabled (false);
+        {
+            juce::AudioBuffer<float> audio (0, 256);
+            juce::MidiBuffer m;
+            m.addEvent (juce::MidiMessage::noteOn (1, 26, static_cast<juce::uint8> (100)), 0);
+            p->processBlock (audio, m);
+            require (! p->snapshot()->sequence.tracks[0].muted, "V3-11: Pad Control OFF still triggered learned pad mute");
+            require (p->snapshot()->bindings[0][SliderRhythmMidiProcessor::mute].cc == 26,
+                     "V3-11: Turning Pad Control OFF erased stored pad binding");
+        }
+        p->setPadControlEnabled (true);
+        p->clearAllBindings();
+        require (p->snapshot()->bindings[0][SliderRhythmMidiProcessor::mute].cc == -1, "V3-11: clearAllBindings failed");
+        require (p->undo() && p->snapshot()->bindings[0][SliderRhythmMidiProcessor::mute].cc == 26,
+                 "V3-11: Undo clearAllBindings failed to restore bindings");
+
+        // GestureSafeSliderAttachment mid-drag destruction must fire endChangeGesture()!
+        {
+            struct GestureSpy final : public juce::AudioProcessorParameter::Listener {
+                int begins = 0, ends = 0;
+                void parameterValueChanged (int, float) override {}
+                void parameterGestureChanged (int, bool gestureIsStarting) override {
+                    if (gestureIsStarting) ++begins;
+                    else ++ends;
+                }
+            } spy;
+            auto* gParam = p->parameters().getParameter (SliderRhythmMidiProcessor::globalSwingParamId());
+            require (gParam != nullptr, "V3-11: Missing global_swing param");
+            gParam->addListener (&spy);
+            {
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+                ed->setSize (1122, 804);
+                juce::Slider* swingDial = nullptr;
+                std::function<void (juce::Component&)> findSwing = [&] (juce::Component& c) {
+                    if (auto* s = dynamic_cast<juce::Slider*> (&c); s && s->getTooltip().startsWith ("Global Swing"))
+                        swingDial = s;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findSwing (*c.getChildComponent (i));
+                };
+                findSwing (*ed);
+                require (swingDial != nullptr, "V3-11: Missing Global Swing dial");
+                const auto pt = swingDial->getLocalBounds().toFloat().getCentre();
+                const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                juce::MouseEvent down (src, pt, juce::ModifierKeys::leftButtonModifier,
+                                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, swingDial, swingDial,
+                                       juce::Time::getCurrentTime(), pt, juce::Time::getCurrentTime(), 1, false);
+                swingDial->mouseDown (down);
+                // Intentionally destroy editor mid-drag WITHOUT mouseUp!
+            }
+            gParam->removeListener (&spy);
+            require (spy.begins > 0 && spy.ends == spy.begins,
+                     "V3-11: Destroying editor mid-drag leaked an unmatched beginChangeGesture()");
+        }
+
+        // MIDI Learn mouseDown with concurrent track-count shrink must NOT UAF!
+        {
+            p->edit ([] (auto& s) { s.sequence.trackCount = 4; });
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+            ed->setSize (1122, 804);
+            juce::TextButton* learnBtn = nullptr;
+            sliderui::ControlButton* lastTrackMute = nullptr;
+            std::function<void (juce::Component&)> findWidgets = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText() == "LEARN") learnBtn = b;
+                if (auto* bb = dynamic_cast<sliderui::ControlButton*> (&c); bb && bb->getButtonText() == "M") lastTrackMute = bb;
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findWidgets (*c.getChildComponent (i));
+            };
+            findWidgets (*ed);
+            require (learnBtn != nullptr && lastTrackMute != nullptr, "V3-11: Missing LEARN or track M button");
+            learnBtn->onClick();
+            // Shrink tracks on processor right before clicking M on track 4 -> async refresh must not UAF mouseDown!
+            p->edit ([] (auto& s) { s.sequence.trackCount = 2; });
+            const auto pt = lastTrackMute->getLocalBounds().toFloat().getCentre();
+            const auto src = juce::Desktop::getInstance().getMainMouseSource();
+            juce::MouseEvent ev (src, pt, juce::ModifierKeys::leftButtonModifier,
+                                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, lastTrackMute, lastTrackMute,
+                                 juce::Time::getCurrentTime(), pt, juce::Time::getCurrentTime(), 1, false);
+            lastTrackMute->mouseDown (ev);
+            lastTrackMute->mouseUp (ev);
+        }
+
+        // MidiMapPanel overlay opens, toggles PADS / LEARN NOTES, and closes cleanly.
+        {
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+            ed->setSize (1122, 804);
+            juce::TextButton* mapBtn = nullptr;
+            std::function<void (juce::Component&)> findMap = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText().startsWith ("MIDI MAP")) mapBtn = b;
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findMap (*c.getChildComponent (i));
+            };
+            findMap (*ed);
+            require (mapBtn != nullptr, "V3-11: Missing MAP header button");
+            mapBtn->onClick();
+            juce::TextButton* padsBtn = nullptr;
+            juce::TextButton* learnNotesBtn = nullptr;
+            std::function<void (juce::Component&)> findOverlay = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
+                    if (b->getButtonText().startsWith ("PADS:")) padsBtn = b;
+                    if (b->getButtonText().startsWith ("LEARN NOTES:")) learnNotesBtn = b;
+                }
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findOverlay (*c.getChildComponent (i));
+            };
+            findOverlay (*ed);
+            require (padsBtn != nullptr && learnNotesBtn != nullptr, "V3-11: MidiMapPanel overlay controls missing");
+            const bool prevPads = p->isPadControlEnabled();
+            padsBtn->onClick();
+            require (p->isPadControlEnabled() != prevPads, "V3-11: PADS toggle in MidiMapPanel did not update processor");
+            mapBtn->onClick(); // Close overlay
+        }
+    }
+
+    // 12. Scoped & phase-aligned MIDI export (singleTrackIndex ignores live Solo; startTick preserves odd-length phase).
+    {
+        auto st = sliderseq::makeDefaultState();
+        st.trackCount = 2;
+        st.tracks[0].solo = true; // Solo Track 0 (Kick)
+        st.tracks[1].slot = 1;
+        st.tracks[1].patterns[0] = sliderseq::makePattern ("Snare 3step", 16, { 0 });
+        st.tracks[1].patterns[0].length = 3; // 3 * 72 = 216 ticks cycle
+        // Export ONLY Track 1 (Snare) despite Track 0 being Solo, starting at tick 72 (mid-cycle phase)!
+        const auto mf = midiexporter::buildMidiFile (st, 1, 120.0, 4, 4, 72.0, 1);
+        const auto* seq = mf.getTrack (0);
+        require (seq != nullptr, "V3-12: Missing exported MIDI track");
+        int snareOns = 0, kickOns = 0;
+        double firstSnareTick = -1.0;
+        for (int i = 0; i < seq->getNumEvents(); ++i) {
+            const auto& ev = *seq->getEventPointer (i);
+            if (ev.message.isNoteOn()) {
+                if (ev.message.getNoteNumber() == 38) {
+                    if (firstSnareTick < 0.0) firstSnareTick = ev.message.getTimeStamp();
+                    ++snareOns;
+                }
+                if (ev.message.getNoteNumber() == 36) ++kickOns;
+            }
+        }
+        // At startTick=72, next multiple of 216 is tick 216 -> shifted relative tick = 216 - 72 = 144!
+        require (kickOns == 0 && snareOns > 0 && std::abs (firstSnareTick - 144.0) < 1e-3,
+                 "V3-12: Single-track phase-aligned MIDI export mismatched expected snare tick 144");
+    }
+
+    // 13. v1.0 First Official Release Parameter Freeze Contract: exact 145 IDs, ranges, and AU versionHints.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        require (p->getParameters().size() == 145, "FREEZE: Expected exactly 145 host parameters");
+
+        auto verifyIntParam = [&] (const juce::String& id, int minV, int maxV, int expectedHint) {
+            auto* rp = dynamic_cast<juce::AudioParameterInt*> (p->parameters().getParameter (id));
+            require (rp != nullptr, ("FREEZE: Missing or wrong type for int parameter " + id).toRawUTF8());
+            require (rp->getRange().getStart() == minV && rp->getRange().getEnd() == maxV,
+                     ("FREEZE: Range mismatch for " + id).toRawUTF8());
+            require (rp->getVersionHint() == expectedHint,
+                     ("FREEZE: AU versionHint mismatch for " + id).toRawUTF8());
+        };
+        auto verifyBoolParam = [&] (const juce::String& id, int expectedHint) {
+            auto* rp = dynamic_cast<juce::AudioParameterBool*> (p->parameters().getParameter (id));
+            require (rp != nullptr, ("FREEZE: Missing or wrong type for bool parameter " + id).toRawUTF8());
+            require (rp->getVersionHint() == expectedHint,
+                     ("FREEZE: AU versionHint mismatch for " + id).toRawUTF8());
+        };
+        auto verifyChoiceParam = [&] (const juce::String& id, int choiceCount, int expectedHint) {
+            auto* rp = dynamic_cast<juce::AudioParameterChoice*> (p->parameters().getParameter (id));
+            require (rp != nullptr && rp->choices.size() == choiceCount,
+                     ("FREEZE: Missing or wrong choice count for " + id).toRawUTF8());
+            require (rp->getVersionHint() == expectedHint,
+                     ("FREEZE: AU versionHint mismatch for " + id).toRawUTF8());
+        };
+
+        verifyIntParam ("global_swing", -100, 100, upstreamcompat::kAuHintGen2GlobalSwing);
+        for (int t = 0; t < sliderseq::maxTracks; ++t) {
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "slot"), 0, 13, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyChoiceParam (SliderRhythmMidiProcessor::paramId (t, "rate"), 5, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "velocity"), 1, 127, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "groove"), 0, 100, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "mod_amt"), 0, 100, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyBoolParam (SliderRhythmMidiProcessor::paramId (t, "mute"), upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyBoolParam (SliderRhythmMidiProcessor::paramId (t, "solo"), upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "loop_steps"), 0, 64, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "macro"), 0, 100, upstreamcompat::kAuHintGen3TrackMacro);
+        }
+    }
+}

@@ -45,23 +45,173 @@ enum class UnmappedRouteMode : int {
 };
 
 enum class InputChannelMatch : int {
-    autoLiveCh1 = 0, // Exact (ch, note) first; fallback to note-only when incoming channel is 1 (Ableton Live VST3).
+    autoLiveCh1 = 0, // Exact (ch, note) first; fallback to note-only when incoming channel is 1 (CH 1-only VST3 hosts).
     omni = 1,        // Match any incoming channel by note number (exact channel still disambiguates shared notes).
     strict = 2       // Require exact (channel, note) match on all hosts.
 };
 
-enum class MacroMode : int {
-    build = 0,     // 0..100%: Velocity up + flatten mod + loop cap tightening + 2x roll climax.
-    density = 1,   // Bipolar 0..100 (50=0%): Thinning (<50) <-> Original (50) <-> Ghost + Ratchet (>50).
-    roll = 2,      // 0..100%: Phase-locked polyrhythmic stutter / roll (OFF -> 8 -> 6 -> 4 -> 3 -> 2 -> 1 -> 2x 1).
-    human = 3,     // Bipolar 0..100 (50=0%): Tight/Machine (<50) <-> Original (50) <-> Loose/Humanized (>50).
-    velocity = 4,  // Direct single-parameter override: Velocity (1..127).
-    swing = 5,     // Direct single-parameter override: Track Swing % (0..100).
-    loopSteps = 6, // Direct single-parameter override: Loop Steps (0=OFF, 64..1).
-    rate = 7,      // Direct single-parameter override: Rate (1/3..3x).
-    modAmount = 8, // Direct single-parameter override: Mod Amount (0..100).
-    count = 9
+enum class SwingGrid : int {
+    sixteenth = 0, // 16th-note swing: shifts 2nd & 4th 16ths ('e' and 'a') within each 8th pair (144 ticks).
+    eighth = 1     // 8th-note swing: shifts offbeat 8th ('&') within each quarter beat pair (288 ticks).
 };
+
+constexpr int maxMacroZones = 8;
+
+enum class MacroTarget : int {
+    none = 0,
+    velocity = 1,   // 1..127
+    modAmount = 2,  // 0..100
+    swing = 3,      // 0..100
+    gate = 4,       // 0..7 index into kMacroGateTicks
+    loopSteps = 5,  // 0 = OFF, 1..64
+    rate = 6,       // 0..4 index into kStandardRates
+    velScale = 7,   // 10..200 (%)
+    slot = 8,       // 0..13 (clamped to track min..max slot)
+    densityUp = 9,  // 0..100% unipolar Ghost + Ratchet
+    densityDn = 10, // 0..100% unipolar Thinning
+    humanize = 11,  // 0..100% unipolar Loose Humanize
+    tighten = 12,   // 0..100% unipolar Machine Tighten
+    count = 13
+};
+
+enum class MacroZonePreset : int {
+    empty = 0,
+    build = 1,
+    roll = 2,
+    densityUp = 3,
+    densityDn = 4,
+    humanize = 5,
+    tighten = 6
+};
+
+inline constexpr std::array<double, 8> kMacroGateTicks { 12.0, 18.0, 24.0, 48.0, 72.0, 144.0, 216.0, 288.0 };
+inline constexpr std::array<const char*, 8> kMacroGateShortLabels { "1/96", "1/64", "1/48", "1/24", "1/16", "1/8", "3/16", "1/4" };
+inline constexpr std::array<double, 5> kStandardRates { 1.0 / 3.0, 0.5, 1.0, 2.0, 3.0 };
+inline constexpr std::array<const char*, 5> kStandardRateLabels { "1/3", "1/2", "1x", "2x", "3x" };
+
+struct MacroZone {
+    int startPct = 0;                // 0..100: Macro % where this zone starts (below = deadzone)
+    int endPct = 100;                // 0..100: Macro % where this zone reaches targetValue (above = holds targetValue)
+    MacroTarget target = MacroTarget::none;
+    int targetValue = 0;             // Unipolar single-direction destination value in native target units
+
+    bool operator== (const MacroZone& o) const noexcept {
+        return startPct == o.startPct && endPct == o.endPct
+            && target == o.target && targetValue == o.targetValue;
+    }
+};
+
+inline MacroTarget clampMacroTarget (int raw) noexcept {
+    return static_cast<MacroTarget> (std::clamp (raw, 0, static_cast<int> (MacroTarget::count) - 1));
+}
+
+inline int macroTargetMin (MacroTarget target) noexcept {
+    switch (target) {
+        case MacroTarget::velocity:  return 1;
+        case MacroTarget::modAmount: return 0;
+        case MacroTarget::swing:     return 0;
+        case MacroTarget::gate:      return 0;
+        case MacroTarget::loopSteps: return 0;
+        case MacroTarget::rate:      return 0;
+        case MacroTarget::velScale:  return 10;
+        case MacroTarget::slot:      return 0;
+        case MacroTarget::densityUp:
+        case MacroTarget::densityDn:
+        case MacroTarget::humanize:
+        case MacroTarget::tighten:   return 0;
+        case MacroTarget::none:
+        case MacroTarget::count:     break;
+    }
+    return 0;
+}
+
+inline int macroTargetMax (MacroTarget target) noexcept {
+    switch (target) {
+        case MacroTarget::velocity:  return 127;
+        case MacroTarget::modAmount: return 100;
+        case MacroTarget::swing:     return 100;
+        case MacroTarget::gate:      return 7;
+        case MacroTarget::loopSteps: return 64;
+        case MacroTarget::rate:      return 4;
+        case MacroTarget::velScale:  return 200;
+        case MacroTarget::slot:      return 13;
+        case MacroTarget::densityUp:
+        case MacroTarget::densityDn:
+        case MacroTarget::humanize:
+        case MacroTarget::tighten:   return 100;
+        case MacroTarget::none:
+        case MacroTarget::count:     break;
+    }
+    return 0;
+}
+
+inline int clampMacroTargetValue (MacroTarget target, int raw) noexcept {
+    return std::clamp (raw, macroTargetMin (target), macroTargetMax (target));
+}
+
+inline MacroZone sanitizeMacroZone (MacroZone z) noexcept {
+    z.startPct = std::clamp (z.startPct, 0, 100);
+    z.endPct = std::clamp (z.endPct, z.startPct, 100);
+    z.target = clampMacroTarget (static_cast<int> (z.target));
+    z.targetValue = clampMacroTargetValue (z.target, z.targetValue);
+    return z;
+}
+
+inline const char* macroTargetShortLabel (MacroTarget target) noexcept {
+    switch (target) {
+        case MacroTarget::none:      return "NONE";
+        case MacroTarget::velocity:  return "VEL";
+        case MacroTarget::modAmount: return "DEPTH";
+        case MacroTarget::swing:     return "SWG";
+        case MacroTarget::gate:      return "GATE";
+        case MacroTarget::loopSteps: return "LOOP";
+        case MacroTarget::rate:      return "RATE";
+        case MacroTarget::velScale:  return "VEL %";
+        case MacroTarget::slot:      return "SLOT";
+        case MacroTarget::densityUp: return "DENS+";
+        case MacroTarget::densityDn: return "DENS-";
+        case MacroTarget::humanize:  return "HUM+";
+        case MacroTarget::tighten:   return "TIGHT";
+        case MacroTarget::count:     break;
+    }
+    return "NONE";
+}
+
+inline const char* macroTargetMenuLabel (MacroTarget target) noexcept {
+    switch (target) {
+        case MacroTarget::none:      return "None (Unassigned)";
+        case MacroTarget::velocity:  return "VEL   - Velocity (1-127)";
+        case MacroTarget::modAmount: return "DEPTH - Vel Mod Depth (0-100)";
+        case MacroTarget::swing:     return "SWG   - Track Swing % (0-100%)";
+        case MacroTarget::gate:      return "GATE  - Gate Length (1/96-1/4)";
+        case MacroTarget::loopSteps: return "LOOP  - Loop Steps (OFF / 1-64)";
+        case MacroTarget::rate:      return "RATE  - Clock Division (1/3-3x)";
+        case MacroTarget::velScale:  return "VEL % - Slot Vel Scale (10-200%)";
+        case MacroTarget::slot:      return "SLOT  - Pattern Fader Slot";
+        case MacroTarget::densityUp: return "DENS+ - Ghost & Ratchet Density";
+        case MacroTarget::densityDn: return "DENS- - Musical Thinning";
+        case MacroTarget::humanize:  return "HUM+  - Loose Humanize";
+        case MacroTarget::tighten:   return "TIGHT - Machine Tighten";
+        case MacroTarget::count:     break;
+    }
+    return "None";
+}
+
+inline int nearestMacroGateIndex (double gateTicks) noexcept {
+    int best = 2;
+    double bestDiff = 1e9;
+    for (int i = 0; i < 8; ++i) {
+        const double d = std::abs (gateTicks - kMacroGateTicks[static_cast<size_t> (i)]);
+        if (d < bestDiff) { bestDiff = d; best = i; }
+    }
+    return best;
+}
+
+inline std::array<MacroZone, maxMacroZones> makeDefaultMacroZones() noexcept {
+    std::array<MacroZone, maxMacroZones> zones {};
+    zones[0] = { 0, 100, MacroTarget::none, 0 };
+    return zones;
+}
 
 inline const char* modShapeLabel (ModShape shape) noexcept {
     switch (shape) {
@@ -95,19 +245,9 @@ inline InputChannelMatch clampInputChannelMatch (int raw) noexcept {
     return static_cast<InputChannelMatch> (std::clamp (raw, 0, 2));
 }
 
-inline MacroMode clampMacroMode (int raw) noexcept {
-    return static_cast<MacroMode> (std::clamp (raw, 0, static_cast<int> (MacroMode::count) - 1));
+inline SwingGrid clampSwingGrid (int raw) noexcept {
+    return static_cast<SwingGrid> (std::clamp (raw, 0, 1));
 }
-
-inline bool isMacroBipolar (MacroMode mode) noexcept {
-    return mode == MacroMode::density || mode == MacroMode::human;
-}
-
-inline int defaultMacroValueForMode (MacroMode mode) noexcept {
-    return isMacroBipolar (mode) ? 50 : 0;
-}
-
-inline constexpr std::array<double, 5> kStandardRates { 1.0 / 3.0, 0.5, 1.0, 2.0, 3.0 };
 
 inline int rateToIndex (double rate) noexcept {
     int best = 2;
@@ -120,45 +260,80 @@ inline int rateToIndex (double rate) noexcept {
 }
 
 template <typename TrackType>
-inline int neutralMacroValueForTrack (MacroMode mode, const TrackType& track) noexcept {
-    switch (mode) {
-        case MacroMode::velocity:
-            return std::clamp (static_cast<int> (std::lround ((std::clamp (track.velocity, 1, 127) - 1) * 100.0 / 126.0)), 0, 100);
-        case MacroMode::swing:
-            return std::clamp (track.groove, 0, 100);
-        case MacroMode::loopSteps:
-            return track.loopStepsOverride <= 0
-                ? 0
-                : std::clamp (static_cast<int> (std::lround (1.0 + (64 - std::clamp (track.loopStepsOverride, 1, 64)) * 99.0 / 63.0)), 1, 100);
-        case MacroMode::rate:
-            return 25 * rateToIndex (track.rate);
-        case MacroMode::modAmount:
-            return std::clamp (track.modAmount, 0, 100);
-        default:
-            return defaultMacroValueForMode (mode);
+inline int defaultMacroTargetValueForTrack (MacroTarget target, const TrackType& track, float slotVelScale = 1.0f) noexcept {
+    switch (target) {
+        case MacroTarget::velocity:  return track.velocity >= 115 ? 55 : 127;
+        case MacroTarget::modAmount: return track.modAmount >= 50 ? 0 : 80;
+        case MacroTarget::swing:     return track.groove >= 50 ? 0 : 100;
+        case MacroTarget::gate:      return nearestMacroGateIndex (track.gateTicks) >= 4 ? 1 : 5;
+        case MacroTarget::loopSteps: return 2;
+        case MacroTarget::rate:      return rateToIndex (track.rate) >= 3 ? 1 : 3;
+        case MacroTarget::velScale:  return slotVelScale >= 1.25f ? 60 : 150;
+        case MacroTarget::slot:      return std::clamp (track.activeZones, 1, slotsPerTrack);
+        case MacroTarget::densityUp:
+        case MacroTarget::densityDn:
+        case MacroTarget::humanize:
+        case MacroTarget::tighten:   return 100;
+        case MacroTarget::none:
+        case MacroTarget::count:     break;
+    }
+    return 0;
+}
+
+template <typename TrackType>
+inline void applyMacroZonePreset (TrackType& track, MacroZonePreset preset) noexcept {
+    track.macroZones = makeDefaultMacroZones();
+    switch (preset) {
+        case MacroZonePreset::empty:
+            track.macroZoneCount = 1;
+            break;
+        case MacroZonePreset::build:
+            track.macroZoneCount = 5;
+            track.macroZones[0] = { 0,  60, MacroTarget::velocity,  127 };
+            track.macroZones[1] = { 0,  50, MacroTarget::modAmount, 0 };
+            track.macroZones[2] = { 40, 95, MacroTarget::loopSteps, 1 };
+            track.macroZones[3] = { 82, 100, MacroTarget::rate,     3 }; // 2x
+            track.macroZones[4] = { 0,  100, MacroTarget::gate,     1 }; // 1/64
+            break;
+        case MacroZonePreset::roll:
+            track.macroZoneCount = 2;
+            track.macroZones[0] = { 5,  87, MacroTarget::loopSteps, 1 };
+            track.macroZones[1] = { 87, 100, MacroTarget::rate,     3 }; // 2x
+            break;
+        case MacroZonePreset::densityUp:
+            track.macroZoneCount = 1;
+            track.macroZones[0] = { 0, 100, MacroTarget::densityUp, 100 };
+            break;
+        case MacroZonePreset::densityDn:
+            track.macroZoneCount = 1;
+            track.macroZones[0] = { 0, 100, MacroTarget::densityDn, 100 };
+            break;
+        case MacroZonePreset::humanize:
+            track.macroZoneCount = 1;
+            track.macroZones[0] = { 0, 100, MacroTarget::humanize, 100 };
+            break;
+        case MacroZonePreset::tighten:
+            track.macroZoneCount = 1;
+            track.macroZones[0] = { 0, 100, MacroTarget::tighten, 100 };
+            break;
     }
 }
 
-inline const char* macroModeLabel (MacroMode mode) noexcept {
-    switch (mode) {
-        case MacroMode::build: return "BUILD";
-        case MacroMode::density: return "DENSITY";
-        case MacroMode::roll: return "ROLL";
-        case MacroMode::human: return "HUMAN";
-        case MacroMode::velocity: return "-> VEL";
-        case MacroMode::swing: return "-> SWING";
-        case MacroMode::loopSteps: return "-> LOOP";
-        case MacroMode::rate: return "-> RATE";
-        case MacroMode::modAmount: return "-> MOD";
-        case MacroMode::count: break;
-    }
-    return "BUILD";
+inline double evaluateMacroZoneProgress (const MacroZone& z, int macroValue) noexcept {
+    const int mv = std::clamp (macroValue, 0, 100);
+    if (mv <= 0) return 0.0;
+    const int s = std::clamp (z.startPct, 0, 100);
+    const int e = std::clamp (z.endPct, s, 100);
+    if (s == e) return mv >= s ? 1.0 : 0.0;
+    if (mv <= s) return 0.0;
+    if (mv >= e) return 1.0;
+    return static_cast<double> (mv - s) / static_cast<double> (e - s);
 }
 
 inline const char* endZoneShortLabel (EndZoneMode mode) noexcept {
     switch (mode) {
         case EndZoneMode::off: return "OFF";
-        case EndZoneMode::block: return "BLK";
+        case EndZoneMode::block: return "MUTE";
         case EndZoneMode::thru: return "THRU";
     }
     return "OFF";
@@ -175,6 +350,41 @@ inline int trackMaxSlot (int activeZones, EndZoneMode topMode) noexcept {
 
 inline int clampTrackSlot (int slot, int activeZones, EndZoneMode bottomMode, EndZoneMode topMode) noexcept {
     return std::clamp (slot, trackMinSlot (bottomMode), trackMaxSlot (activeZones, topMode));
+}
+
+// Single authoritative slot assignment rule shared by UI, hardware MIDI, host APVTS, and state restore.
+template <typename TrackType>
+inline void applyTrackSlotValue (TrackType& track, int rawSlot) noexcept {
+    track.slot = clampTrackSlot (rawSlot, track.activeZones, track.bottomMode, track.topMode);
+    if (isTrackGeneratingZone (track.slot, track.activeZones, track.bottomMode, track.topMode))
+        track.lastPatternSlot = track.slot;
+    else
+        track.lastPatternSlot = std::clamp (track.lastPatternSlot, 1, std::clamp (track.activeZones, 1, slotsPerTrack));
+}
+
+// Maps 7-bit hardware MIDI CC (0..127) to track slot [minS..maxS] with 1.5-CC hysteresis around step boundaries
+// to prevent jittery hardware faders oscillating across zone borders (e.g. 12 <-> TOP THRU), while guaranteeing
+// exact CC 0 -> minS and CC 127 -> maxS endpoint reachability.
+inline int mapCcToTrackSlotWithHysteresis (int ccVal, int currentSlot, int minS, int maxS) noexcept {
+    const int d2 = std::clamp (ccVal, 0, 127);
+    if (maxS <= minS) return minS;
+    if (d2 == 0) return minS;
+    if (d2 == 127) return maxS;
+    const double span = static_cast<double> (maxS - minS);
+    const double exact = static_cast<double> (minS) + static_cast<double> (d2) * span / 127.0;
+    const int candidate = std::clamp (static_cast<int> (std::lround (exact)), minS, maxS);
+    const int clampedCur = std::clamp (currentSlot, minS, maxS);
+    if (candidate == clampedCur) return clampedCur;
+    // Apply hysteresis only to adjacent single-step boundary crossings (keeps fast throws responsive).
+    if (std::abs (candidate - clampedCur) == 1) {
+        const double boundaryCc = ((static_cast<double> (std::min (candidate, clampedCur) - minS) + 0.5) * 127.0) / span;
+        constexpr double kHysteresisCc = 1.25;
+        if (candidate > clampedCur && static_cast<double> (d2) < boundaryCc + kHysteresisCc)
+            return clampedCur;
+        if (candidate < clampedCur && static_cast<double> (d2) > boundaryCc - kHysteresisCc)
+            return clampedCur;
+    }
+    return candidate;
 }
 
 inline bool isTrackInBottomZone (int slot, EndZoneMode bottomMode) noexcept {
@@ -242,16 +452,16 @@ struct Track {
     EndZoneMode topMode = EndZoneMode::thru;
     MidRouteMode midMode = MidRouteMode::gen;
     EndZoneMode bottomMode = EndZoneMode::block;
-    MacroMode macroMode = MacroMode::build;
-    int macroValue = 0;      // 0..100 (bipolar modes treat 50 as 0% neutral).
+    int macroZoneCount = 1;  // 1..maxMacroZones (default 1 zone: 0..100%)
+    std::array<MacroZone, maxMacroZones> macroZones = makeDefaultMacroZones();
+    int macroValue = 0;      // Unipolar 0..100% (0 = idle)
     double rate = 1.0;
     int midiNote = 36;
     int midiChannel = 10;
     int velocity = 100;
-    int groove = 100;        // Per-track Swing % (0..100), scales globalSwing.
-    bool invertSwingSign = false; // Preserves opposite-direction per-track groove from migrated v1-v3 projects.
+    int groove = 100;        // Per-track Swing % (0..100, default 100% so Global Swing applies directly; 0% opts out).
     ModShape modShape = ModShape::rampUp;
-    int modAmount = 50;
+    int modAmount = 0;       // Per-track Velocity Mod depth (0..100, default OFF).
     int loopStepsOverride = 0; // 0 = use active pattern length, 1..64 = non-destructive loop step cap.
     double gateTicks = 24.0;
     uint16_t chokeMask = 0;  // Bit j set => this track suppresses track j when hitting the same nominal tick.
@@ -262,7 +472,8 @@ struct Track {
 struct State {
     std::array<Track, maxTracks> tracks {};
     int trackCount = 4;
-    int globalSwing = 0; // -100..+100: negative = 16th Shuffle, 0 = Straight, positive = 8th Swing.
+    int globalSwing = 0; // Bipolar -100..+100: negative = early pull, 0 = straight, positive = late swing.
+    SwingGrid swingGrid = SwingGrid::sixteenth;
     UnmappedRouteMode unmappedMode = UnmappedRouteMode::thru;
     InputChannelMatch inputChannelMatch = InputChannelMatch::autoLiveCh1;
     bool legacyThruBypassesMuteSolo = false; // Preserves pre-v5 GEN+THRU input forwarding semantics across re-saves.
@@ -311,16 +522,16 @@ struct RenderTrack {
     EndZoneMode topMode = EndZoneMode::thru;
     MidRouteMode midMode = MidRouteMode::gen;
     EndZoneMode bottomMode = EndZoneMode::block;
-    MacroMode macroMode = MacroMode::build;
+    int macroZoneCount = 1;
+    std::array<MacroZone, maxMacroZones> macroZones = makeDefaultMacroZones();
     int macroValue = 0;
     double rate = 1.0;
     int midiNote = 36;
     int midiChannel = 10;
     int velocity = 100;
     int groove = 100;
-    bool invertSwingSign = false;
     ModShape modShape = ModShape::rampUp;
-    int modAmount = 50;
+    int modAmount = 0;
     int loopStepsOverride = 0;
     double gateTicks = 24.0;
     uint16_t chokeMask = 0;
@@ -338,6 +549,7 @@ struct RenderState {
     std::array<RenderTrack, maxTracks> tracks {};
     int trackCount = 4;
     int globalSwing = 0;
+    SwingGrid swingGrid = SwingGrid::sixteenth;
     PlaybackMode playbackMode = PlaybackMode::gen;
     UnmappedRouteMode unmappedMode = UnmappedRouteMode::thru;
     InputChannelMatch inputChannelMatch = InputChannelMatch::autoLiveCh1;
@@ -370,7 +582,8 @@ inline RenderPattern toRenderPattern (const Pattern& pattern) noexcept {
     out.grid = std::clamp (pattern.grid, 1, 64);
     out.subdivision = std::clamp (pattern.subdivision, 1, 64);
     out.length = std::clamp (pattern.length, 1, out.grid);
-    out.velocityScale = std::clamp (pattern.velocityScale, 0.1f, 2.0f);
+    out.velocityScale = std::isfinite (pattern.velocityScale)
+        ? std::clamp (pattern.velocityScale, 0.1f, 2.0f) : 1.0f;
     uint64_t mask = 0;
     for (int i = 0; i < 64; ++i)
         if (pattern.steps[static_cast<size_t> (i)]) mask |= (1ull << static_cast<unsigned> (i));
@@ -384,21 +597,22 @@ inline RenderTrack toRenderTrack (const Track& track) noexcept {
     out.topMode = track.topMode;
     out.midMode = track.midMode;
     out.bottomMode = track.bottomMode;
-    out.macroMode = track.macroMode;
+    out.macroZoneCount = std::clamp (track.macroZoneCount, 1, maxMacroZones);
+    for (int z = 0; z < maxMacroZones; ++z)
+        out.macroZones[static_cast<size_t> (z)] = sanitizeMacroZone (track.macroZones[static_cast<size_t> (z)]);
     out.macroValue = std::clamp (track.macroValue, 0, 100);
     out.slot = clampTrackSlot (track.slot, out.activeZones, out.bottomMode, out.topMode);
     out.lastPatternSlot = isTrackGeneratingZone (out.slot, out.activeZones, out.bottomMode, out.topMode)
         ? out.slot : std::clamp (track.lastPatternSlot, 1, out.activeZones);
-    out.rate = track.rate;
+    out.rate = (std::isfinite (track.rate) && track.rate > 0.0) ? track.rate : 1.0;
     out.midiNote = std::clamp (track.midiNote, 0, 127);
     out.midiChannel = std::clamp (track.midiChannel, 1, 16);
     out.velocity = std::clamp (track.velocity, 1, 127);
     out.groove = std::clamp (track.groove, 0, 100);
-    out.invertSwingSign = track.invertSwingSign;
     out.modShape = track.modShape;
     out.modAmount = std::clamp (track.modAmount, 0, 100);
     out.loopStepsOverride = std::clamp (track.loopStepsOverride, 0, 64);
-    out.gateTicks = std::clamp (track.gateTicks, 6.0, 288.0);
+    out.gateTicks = std::isfinite (track.gateTicks) ? std::clamp (track.gateTicks, 6.0, 288.0) : 24.0;
     out.chokeMask = track.chokeMask;
     out.muted = track.muted;
     out.solo = track.solo;
@@ -411,6 +625,7 @@ inline RenderState toRenderState (const State& state, PlaybackMode playbackMode)
     RenderState out;
     out.trackCount = std::clamp (state.trackCount, 1, maxTracks);
     out.globalSwing = std::clamp (state.globalSwing, -100, 100);
+    out.swingGrid = state.swingGrid;
     out.playbackMode = playbackMode;
     out.unmappedMode = state.unmappedMode;
     out.inputChannelMatch = state.inputChannelMatch;
@@ -424,9 +639,20 @@ inline void applyRenderPattern (const RenderPattern& src, Pattern& dst) noexcept
     dst.grid = std::clamp (src.grid, 1, 64);
     dst.subdivision = std::clamp (src.subdivision, 1, 64);
     dst.length = std::clamp (src.length, 1, dst.grid);
-    dst.velocityScale = std::clamp (src.velocityScale, 0.1f, 2.0f);
+    dst.velocityScale = std::isfinite (src.velocityScale)
+        ? std::clamp (src.velocityScale, 0.1f, 2.0f) : 1.0f;
     for (int i = 0; i < 64; ++i)
         dst.steps[static_cast<size_t> (i)] = src.step (i);
+}
+
+inline RenderPattern sanitizeRenderPattern (const RenderPattern& src) noexcept {
+    RenderPattern out = src;
+    out.grid = std::clamp (src.grid, 1, 64);
+    out.subdivision = std::clamp (src.subdivision, 1, 64);
+    out.length = std::clamp (src.length, 1, out.grid);
+    out.velocityScale = std::isfinite (src.velocityScale)
+        ? std::clamp (src.velocityScale, 0.1f, 2.0f) : 1.0f;
+    return out;
 }
 
 inline int legacyStepCount (int grid, int length) {
@@ -446,10 +672,11 @@ inline Pattern makePattern (std::string name, int grid, std::initializer_list<in
 inline State makeDefaultState() {
     State state;
     state.globalSwing = 0;
+    state.swingGrid = SwingGrid::sixteenth;
     state.unmappedMode = UnmappedRouteMode::thru;
     state.inputChannelMatch = InputChannelMatch::autoLiveCh1;
     const std::array<const char*, 4> names { "KICK", "SNARE", "CLOSED HH", "OPEN HH" };
-    const std::array<int, 4> notes { 36, 38, 42, 46 }; // Ultrabeat's C1-B2 GM-compatible range.
+    const std::array<int, 4> notes { 36, 38, 42, 46 }; // Standard C1-B2 GM drum note range.
     for (int i = 0; i < maxTracks; ++i) {
         auto& track = state.tracks[static_cast<size_t> (i)];
         track.name = i < 4 ? names[static_cast<size_t> (i)] : "TRACK " + std::to_string (i + 1);
@@ -459,9 +686,11 @@ inline State makeDefaultState() {
         track.topMode = EndZoneMode::thru;
         track.midMode = MidRouteMode::gen;
         track.bottomMode = EndZoneMode::block;
-        track.macroMode = MacroMode::build;
+        track.macroZoneCount = 1;
+        track.macroZones = makeDefaultMacroZones();
         track.macroValue = 0;
         track.groove = 100;
+        track.modAmount = 0;
         track.midiNote = i < 4 ? notes[static_cast<size_t> (i)] : 48 + i - 4;
         track.modShape = i < 2 ? ModShape::rampUp : ModShape::cos8;
         track.gateTicks = i == 3 ? 144.0 : 24.0;
@@ -502,15 +731,20 @@ inline State makeDefaultState() {
     return state;
 }
 
-// Monotonic piecewise-linear host-timeline groove warp driven by globalSwing (-100..+100) scaled by trackSwingPercent (0..100).
-inline double grooveOffsetValue (int globalSwing, int trackSwingPercent, double hostTick) noexcept {
+// Monotonic piecewise-linear host-timeline groove warp (bipolar early/late):
+// - globalSwing (-100..+100) scaled by trackSwingPercent (0..100).
+// - Positive (+1..+100): delays offbeats (50% -> 75%, late swing).
+// - Negative (-100..-1): pulls offbeats earlier (50% -> 25%, early pull).
+// - SwingGrid::sixteenth (default): 144-tick pairs (shifts 'e' & 'a'; beats 1,2,3,4 and '&' stay strictly anchored).
+// - SwingGrid::eighth: 288-tick pairs (shifts '&'; beats 1,2,3,4 stay strictly anchored).
+inline double grooveOffsetValue (int globalSwing, int trackSwingPercent, double hostTick,
+                                 SwingGrid grid = SwingGrid::sixteenth) noexcept {
     const double effective = (std::clamp (globalSwing, -100, 100) / 100.0)
                            * (std::clamp (trackSwingPercent, 0, 100) / 100.0);
     if (std::abs (effective) < 1e-9) return 0.0;
-    const double pairTicks = effective < 0.0 ? 144.0 : 288.0;
+    const double pairTicks = (grid == SwingGrid::eighth) ? 288.0 : 144.0;
     const double half = pairTicks * 0.5;
-    const double amount = std::abs (effective);
-    const double midRatio = 0.5 + 0.25 * amount;
+    const double midRatio = 0.5 + 0.25 * effective;
     double x = std::fmod (hostTick, pairTicks);
     if (x < 0.0) x += pairTicks;
     const double warped = x < half
@@ -520,8 +754,7 @@ inline double grooveOffsetValue (int globalSwing, int trackSwingPercent, double 
 }
 
 inline double grooveOffset (const State& state, const Track& track, double hostTick) noexcept {
-    const int signedGlobal = track.invertSwingSign ? -state.globalSwing : state.globalSwing;
-    return grooveOffsetValue (signedGlobal, track.groove, hostTick);
+    return grooveOffsetValue (state.globalSwing, track.groove, hostTick, state.swingGrid);
 }
 
 inline double accentValue (ModShape modShape, int modAmount, int midiNote, double phaseTick, double period) noexcept {
@@ -575,13 +808,24 @@ inline double deterministicUnitHash (uint32_t a, uint32_t b, uint32_t c) noexcep
 struct EffectiveTrackParams {
     int velocity = 100;
     int groove = 100;
-    int modAmount = 50;
+    int modAmount = 0;
     int loopStepsOverride = 0;
-    int rollStepOffset = 0;    // Anchors BUILD/ROLL shortened windows onto the first active step if [0..len) is silent.
+    int rollStepOffset = 0;    // Anchors Macro-shortened windows onto the first active step if [0..len) is silent.
+    bool macroShortened = false;
     double rate = 1.0;
     double gateTicks = 24.0;
-    double densityDelta = 0.0; // -1..+1 (non-zero in MacroMode::density).
-    double humanLoose = 0.0;   // 0..1 (positive half of MacroMode::human).
+    float velocityScale = 1.0f;
+    int slot = defaultTrackSlot;
+    double densityDelta = 0.0; // -1..+1
+    double humanLoose = 0.0;   // 0..1
+};
+
+struct RenderWindowContext {
+    double barLengthTicks = static_cast<double> (ticksPerBar);
+    double barOriginTick = 0.0;
+    bool hasLoopBounds = false;
+    double loopStartTick = 0.0;
+    double loopEndTick = 0.0;
 };
 
 template <typename PatternType>
@@ -593,6 +837,50 @@ inline bool patternStepActive (const PatternType& pat, int idx) noexcept {
         return pat.steps[static_cast<size_t> (idx)];
 }
 
+template <typename TrackType>
+inline std::array<int, maxMacroZones> sortedMacroZoneOrder (const TrackType& track, int& outCount) noexcept {
+    outCount = std::clamp (track.macroZoneCount, 1, maxMacroZones);
+    std::array<int, maxMacroZones> order {};
+    for (int i = 0; i < outCount; ++i) order[static_cast<size_t> (i)] = i;
+    // Insertion sort by (startPct, index) — deterministic, zero allocations, <= 8 elements.
+    for (int i = 1; i < outCount; ++i) {
+        const int key = order[static_cast<size_t> (i)];
+        const int keyStart = track.macroZones[static_cast<size_t> (key)].startPct;
+        int j = i - 1;
+        while (j >= 0) {
+            const int prev = order[static_cast<size_t> (j)];
+            const int prevStart = track.macroZones[static_cast<size_t> (prev)].startPct;
+            if (prevStart > keyStart || (prevStart == keyStart && prev > key)) {
+                order[static_cast<size_t> (j + 1)] = prev;
+                --j;
+            } else {
+                break;
+            }
+        }
+        order[static_cast<size_t> (j + 1)] = key;
+    }
+    return order;
+}
+
+template <typename TrackType>
+inline int resolveEffectiveTrackSlot (const TrackType& track) noexcept {
+    int effSlot = clampTrackSlot (track.slot, track.activeZones, track.bottomMode, track.topMode);
+    const int mv = std::clamp (track.macroValue, 0, 100);
+    if (mv <= 0) return effSlot;
+    int count = 0;
+    const auto order = sortedMacroZoneOrder (track, count);
+    double curSlot = static_cast<double> (effSlot);
+    for (int i = 0; i < count; ++i) {
+        const auto& z = track.macroZones[static_cast<size_t> (order[static_cast<size_t> (i)])];
+        if (z.target != MacroTarget::slot) continue;
+        const double t = evaluateMacroZoneProgress (z, mv);
+        if (t <= 0.0) continue;
+        const int dst = clampTrackSlot (z.targetValue, track.activeZones, track.bottomMode, track.topMode);
+        curSlot = curSlot + (static_cast<double> (dst) - curSlot) * t;
+    }
+    return clampTrackSlot (static_cast<int> (std::lround (curSlot)), track.activeZones, track.bottomMode, track.topMode);
+}
+
 template <typename TrackType, typename PatternType>
 inline EffectiveTrackParams computeEffectiveTrackForPattern (const TrackType& track, const PatternType& pattern) noexcept {
     EffectiveTrackParams eff;
@@ -602,85 +890,130 @@ inline EffectiveTrackParams computeEffectiveTrackForPattern (const TrackType& tr
     eff.loopStepsOverride = std::clamp (track.loopStepsOverride, 0, 64);
     eff.rate = track.rate;
     eff.gateTicks = std::clamp (track.gateTicks, 6.0, 288.0);
+    eff.velocityScale = std::isfinite (pattern.velocityScale)
+        ? std::clamp (pattern.velocityScale, 0.1f, 2.0f) : 1.0f;
+    eff.slot = resolveEffectiveTrackSlot (track);
 
     const int mv = std::clamp (track.macroValue, 0, 100);
     const int baseLen = effectivePatternLength (pattern.length, pattern.grid, track.loopStepsOverride);
-    static constexpr std::array<double, 5> kMacroRates { 1.0 / 3.0, 0.5, 1.0, 2.0, 3.0 };
     bool macroShortened = false;
 
-    switch (track.macroMode) {
-        case MacroMode::build: {
-            if (mv <= 0) break;
-            const double m = static_cast<double> (mv) / 100.0;
-            const double vBlend = std::clamp (m / 0.60, 0.0, 1.0);
-            const double targetVel = static_cast<double> (std::max (eff.velocity, 124));
-            eff.velocity = std::clamp (static_cast<int> (std::lround (eff.velocity + (targetVel - eff.velocity) * vBlend)), 1, 127);
-            const double modFlatten = std::clamp (m / 0.50, 0.0, 1.0);
-            eff.modAmount = std::clamp (static_cast<int> (std::lround (eff.modAmount * (1.0 - modFlatten))), 0, 100);
-            if (m >= 0.88) { eff.loopStepsOverride = 1; macroShortened = true; }
-            else if (m >= 0.74) { eff.loopStepsOverride = std::min (baseLen, 2); macroShortened = true; }
-            else if (m >= 0.58) { eff.loopStepsOverride = std::min (baseLen, 4); macroShortened = true; }
-            else if (m >= 0.40) { eff.loopStepsOverride = std::min (baseLen, 8); macroShortened = true; }
-            if (m >= 0.82) eff.rate = std::min (6.0, eff.rate * 2.0);
-            eff.gateTicks = std::clamp (eff.gateTicks * (1.0 - 0.35 * m), 6.0, 288.0);
-            break;
-        }
-        case MacroMode::density: {
-            const double d = (static_cast<double> (mv) - 50.0) / 50.0;
-            if (std::abs (d) >= 0.02)
-                eff.densityDelta = std::clamp (d, -1.0, 1.0);
-            break;
-        }
-        case MacroMode::roll: {
-            if (mv < 5) break;
-            macroShortened = true;
-            if (mv < 18) eff.loopStepsOverride = std::min (baseLen, 8);
-            else if (mv < 32) eff.loopStepsOverride = std::min (baseLen, 6);
-            else if (mv < 46) eff.loopStepsOverride = std::min (baseLen, 4);
-            else if (mv < 60) eff.loopStepsOverride = std::min (baseLen, 3);
-            else if (mv < 74) eff.loopStepsOverride = std::min (baseLen, 2);
-            else if (mv < 87) eff.loopStepsOverride = 1;
-            else {
-                eff.loopStepsOverride = 1;
-                eff.rate = std::min (6.0, eff.rate * 2.0);
+    if (mv > 0) {
+        int count = 0;
+        const auto order = sortedMacroZoneOrder (track, count);
+        double curVel = static_cast<double> (eff.velocity);
+        double curGroove = static_cast<double> (eff.groove);
+        double curMod = static_cast<double> (eff.modAmount);
+        double curGate = eff.gateTicks;
+        double curRateIdx = static_cast<double> (rateToIndex (eff.rate));
+        double curVelScalePct = static_cast<double> (eff.velocityScale) * 100.0;
+        double curLoopLen = static_cast<double> (baseLen);
+        bool loopTouched = false;
+        bool rateTouched = false;
+
+        for (int i = 0; i < count; ++i) {
+            const auto& z = track.macroZones[static_cast<size_t> (order[static_cast<size_t> (i)])];
+            if (z.target == MacroTarget::none) continue;
+            const double t = evaluateMacroZoneProgress (z, mv);
+            if (t <= 0.0) continue;
+
+            switch (z.target) {
+                case MacroTarget::velocity: {
+                    const double dst = static_cast<double> (std::clamp (z.targetValue, 1, 127));
+                    curVel += (dst - curVel) * t;
+                    break;
+                }
+                case MacroTarget::modAmount: {
+                    const double dst = static_cast<double> (std::clamp (z.targetValue, 0, 100));
+                    curMod += (dst - curMod) * t;
+                    break;
+                }
+                case MacroTarget::swing: {
+                    const double dst = static_cast<double> (std::clamp (z.targetValue, 0, 100));
+                    curGroove += (dst - curGroove) * t;
+                    break;
+                }
+                case MacroTarget::gate: {
+                    const int gIdx = std::clamp (z.targetValue, 0, 7);
+                    const double dst = kMacroGateTicks[static_cast<size_t> (gIdx)];
+                    curGate += (dst - curGate) * t;
+                    break;
+                }
+                case MacroTarget::loopSteps: {
+                    const int patLen = std::clamp (pattern.length, 1, std::clamp (pattern.grid, 1, 64));
+                    const int dstSteps = z.targetValue <= 0
+                        ? patLen
+                        : std::clamp (z.targetValue, 1, std::clamp (pattern.grid, 1, 64));
+                    curLoopLen += (static_cast<double> (dstSteps) - curLoopLen) * t;
+                    loopTouched = true;
+                    break;
+                }
+                case MacroTarget::rate: {
+                    const double dstIdx = static_cast<double> (std::clamp (z.targetValue, 0, 4));
+                    curRateIdx += (dstIdx - curRateIdx) * t;
+                    rateTouched = true;
+                    break;
+                }
+                case MacroTarget::velScale: {
+                    const double dstPct = static_cast<double> (std::clamp (z.targetValue, 10, 200));
+                    curVelScalePct += (dstPct - curVelScalePct) * t;
+                    break;
+                }
+                case MacroTarget::slot:
+                    break; // Resolved via resolveEffectiveTrackSlot() before pattern lookup.
+                case MacroTarget::densityUp: {
+                    const double amt = (std::clamp (z.targetValue, 0, 100) / 100.0) * t;
+                    eff.densityDelta = std::clamp (eff.densityDelta + amt, -1.0, 1.0);
+                    break;
+                }
+                case MacroTarget::densityDn: {
+                    const double amt = (std::clamp (z.targetValue, 0, 100) / 100.0) * t;
+                    eff.densityDelta = std::clamp (eff.densityDelta - amt, -1.0, 1.0);
+                    break;
+                }
+                case MacroTarget::humanize: {
+                    const double h = (std::clamp (z.targetValue, 0, 100) / 100.0) * t;
+                    if (h >= 0.02) {
+                        curGroove += (100.0 - curGroove) * (0.70 * h);
+                        curMod += (100.0 - curMod) * (0.50 * h);
+                        eff.humanLoose = std::max (eff.humanLoose, h);
+                    }
+                    break;
+                }
+                case MacroTarget::tighten: {
+                    const double tight = (std::clamp (z.targetValue, 0, 100) / 100.0) * t;
+                    if (tight >= 0.02) {
+                        curGroove *= (1.0 - tight);
+                        curMod *= (1.0 - 0.85 * tight);
+                        curGate *= (1.0 - 0.50 * tight);
+                    }
+                    break;
+                }
+                case MacroTarget::none:
+                case MacroTarget::count:
+                    break;
             }
-            break;
         }
-        case MacroMode::human: {
-            const double h = (static_cast<double> (mv) - 50.0) / 50.0;
-            if (h <= -0.02) {
-                const double tight = -h;
-                eff.groove = std::clamp (static_cast<int> (std::lround (eff.groove * (1.0 - tight))), 0, 100);
-                eff.modAmount = std::clamp (static_cast<int> (std::lround (eff.modAmount * (1.0 - 0.85 * tight))), 0, 100);
-                eff.gateTicks = std::clamp (eff.gateTicks * (1.0 - 0.50 * tight), 6.0, 288.0);
-            } else if (h >= 0.02) {
-                eff.groove = std::clamp (static_cast<int> (std::lround (eff.groove + (100.0 - eff.groove) * (0.70 * h))), 0, 100);
-                eff.modAmount = std::clamp (static_cast<int> (std::lround (eff.modAmount + (100.0 - eff.modAmount) * (0.50 * h))), 0, 100);
-                eff.humanLoose = h;
+
+        eff.velocity = std::clamp (static_cast<int> (std::lround (curVel)), 1, 127);
+        eff.groove = std::clamp (static_cast<int> (std::lround (curGroove)), 0, 100);
+        eff.modAmount = std::clamp (static_cast<int> (std::lround (curMod)), 0, 100);
+        eff.gateTicks = std::clamp (curGate, 6.0, 288.0);
+        eff.velocityScale = std::clamp (static_cast<float> (curVelScalePct / 100.0), 0.1f, 2.0f);
+        if (rateTouched)
+            eff.rate = kStandardRates[static_cast<size_t> (std::clamp (static_cast<int> (std::lround (curRateIdx)), 0, 4))];
+        if (loopTouched) {
+            const int nextLoop = std::clamp (static_cast<int> (std::lround (curLoopLen)), 1, std::clamp (pattern.grid, 1, 64));
+            if (nextLoop != baseLen || track.loopStepsOverride > 0) {
+                eff.loopStepsOverride = nextLoop;
+                macroShortened = (nextLoop < baseLen);
             }
-            break;
         }
-        case MacroMode::velocity:
-            eff.velocity = std::clamp (1 + static_cast<int> (std::lround (mv * 126.0 / 100.0)), 1, 127);
-            break;
-        case MacroMode::swing:
-            eff.groove = mv;
-            break;
-        case MacroMode::loopSteps:
-            eff.loopStepsOverride = mv <= 0 ? 0 : std::clamp (65 - static_cast<int> (std::lround (1.0 + (mv - 1) * 63.0 / 99.0)), 1, 64);
-            break;
-        case MacroMode::rate:
-            eff.rate = kMacroRates[static_cast<size_t> (std::clamp (static_cast<int> (std::lround (mv * 4.0 / 100.0)), 0, 4))];
-            break;
-        case MacroMode::modAmount:
-            eff.modAmount = mv;
-            break;
-        case MacroMode::count:
-            break;
     }
 
-    // Ensure BUILD/ROLL never drops into dead silence on backbeat patterns (e.g., Snare active only on steps 4 & 12):
+    // Ensure Macro loop tightening never drops into dead silence on backbeat patterns (e.g., Snare active only on steps 4 & 12):
     // if the shortened slice [0, activeLen) has no active steps, anchor it on the first active step in the pattern.
+    eff.macroShortened = macroShortened;
     if (macroShortened && eff.loopStepsOverride > 0) {
         const int effLen = effectivePatternLength (pattern.length, pattern.grid, eff.loopStepsOverride);
         bool hasHitInSlice = false;
@@ -694,6 +1027,12 @@ inline EffectiveTrackParams computeEffectiveTrackForPattern (const TrackType& tr
         }
     }
     return eff;
+}
+
+inline int resolveEffectiveSourceStep (int step, int baseLen, int activeLen, const EffectiveTrackParams& eff) noexcept {
+    if (eff.macroShortened)
+        return (step + eff.rollStepOffset) % std::max (1, baseLen);
+    return step % std::max (1, activeLen);
 }
 
 template <typename TrackType>
@@ -798,19 +1137,20 @@ inline int stepModulatedVelocity (const Track& track, const Pattern& pattern, in
     const double stepTicks = pattern.stepTicks();
     const double period = std::max (1.0, activeLen * stepTicks);
     const int clampedStep = std::clamp (stepIndex, 0, std::max (0, activeLen - 1));
-    const int srcStep = (clampedStep + eff.rollStepOffset) % std::max (1, baseLen);
+    const int srcStep = resolveEffectiveSourceStep (clampedStep, baseLen, activeLen, eff);
     const double phase = clampedStep * stepTicks;
     const auto stepEval = evaluateMacroStep (pattern.steps[static_cast<size_t> (srcStep)],
                                              clampedStep, activeLen, stepTicks, track.midiNote, eff.densityDelta);
     return computeFinalStepVelocity (eff.velocity, track.modShape, eff.modAmount, track.midiNote,
-                                     phase, period, pattern.velocityScale, stepEval.velocityFactor);
+                                     phase, period, eff.velocityScale, stepEval.velocityFactor);
 }
 
 template <typename Sequence>
 inline bool isTrackAudible (const Sequence& state, int index, bool anySolo) noexcept {
     if (index < 0 || index >= std::clamp (state.trackCount, 0, maxTracks)) return false;
     const auto& track = state.tracks[static_cast<size_t> (index)];
-    return isTrackGeneratingZone (track.slot, track.activeZones, track.bottomMode, track.topMode)
+    const int effSlot = resolveEffectiveTrackSlot (track);
+    return isTrackGeneratingZone (effSlot, track.activeZones, track.bottomMode, track.topMode)
         && ! track.muted && (! anySolo || track.solo);
 }
 
@@ -941,9 +1281,14 @@ inline size_t applyChokePass (const RenderState& state, OnsetEvent* events, size
 
 template <typename EmitFn>
 inline void collectCandidateOnsets (const RenderState& state, double startTick, double endTick,
-                                    bool expandWindowForChoke, EmitFn&& emit) noexcept {
+                                    bool expandWindowForChoke, const RenderWindowContext& ctx, EmitFn&& emit) noexcept {
     const int count = std::clamp (state.trackCount, 0, maxTracks);
     const uint16_t activeTrackBits = count >= 16 ? 0xffffu : static_cast<uint16_t> ((1u << static_cast<unsigned> (count)) - 1u);
+    const double safeBarLen = (std::isfinite (ctx.barLengthTicks) && ctx.barLengthTicks > 1.0)
+        ? ctx.barLengthTicks : static_cast<double> (ticksPerBar);
+    const double safeBarOrigin = std::isfinite (ctx.barOriginTick) ? ctx.barOriginTick : 0.0;
+    const bool validLoop = ctx.hasLoopBounds && std::isfinite (ctx.loopStartTick) && std::isfinite (ctx.loopEndTick)
+                        && ctx.loopEndTick > ctx.loopStartTick + 1e-6;
     bool anySolo = false;
     uint16_t chokeParticipantMask = 0u;
     for (int i = 0; i < count; ++i) {
@@ -957,7 +1302,8 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
     }
 
     // Compute tight exact timing-shift envelope across choke participants (sum of max swing + 2x max human
-    // covers opposite-direction shifts like +72 swing vs -14 human, while collapsing to ~0 when straight).
+    // covers opposite-direction shifts like ±72 swing vs ∓14 human, while collapsing to ~0 when straight).
+    const double maxSwingTicks = (state.swingGrid == SwingGrid::eighth) ? 72.0 : 36.0;
     double maxChokeShift = 0.0;
     if (expandWindowForChoke && chokeParticipantMask != 0u) {
         double maxSwingBound = 0.0;
@@ -965,13 +1311,14 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
         for (int i = 0; i < count; ++i) {
             if ((chokeParticipantMask & static_cast<uint16_t> (1u << static_cast<unsigned> (i))) == 0u) continue;
             const auto& tr = state.tracks[static_cast<size_t> (i)];
-            if (! isTrackGeneratingZone (tr.slot, tr.activeZones, tr.bottomMode, tr.topMode)
+            const int effSlot = resolveEffectiveTrackSlot (tr);
+            if (! isTrackGeneratingZone (effSlot, tr.activeZones, tr.bottomMode, tr.topMode)
                 || tr.muted || (anySolo && ! tr.solo)) continue;
             const int maxZone = std::clamp (tr.activeZones, 1, slotsPerTrack);
-            const auto& pat = tr.patterns[static_cast<size_t> (std::clamp (tr.slot - 1, 0, maxZone - 1))];
+            const auto& pat = tr.patterns[static_cast<size_t> (std::clamp (effSlot - 1, 0, maxZone - 1))];
             const auto eff = computeEffectiveTrackForPattern (tr, pat);
             const double swingBound = (state.globalSwing != 0)
-                ? (72.0 * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
+                ? (maxSwingTicks * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
                 : 0.0;
             const double humanBound = eff.humanLoose > 0.0 ? (14.0 * eff.humanLoose) : 0.0;
             maxSwingBound = std::max (maxSwingBound, swingBound);
@@ -982,10 +1329,11 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
 
     for (int index = 0; index < count; ++index) {
         const auto& track = state.tracks[static_cast<size_t> (index)];
-        if (! isTrackGeneratingZone (track.slot, track.activeZones, track.bottomMode, track.topMode)
+        const int effSlot = resolveEffectiveTrackSlot (track);
+        if (! isTrackGeneratingZone (effSlot, track.activeZones, track.bottomMode, track.topMode)
             || track.muted || (anySolo && ! track.solo)) continue;
         const int maxZone = std::clamp (track.activeZones, 1, slotsPerTrack);
-        const int patternIdx = std::clamp (track.slot - 1, 0, maxZone - 1);
+        const int patternIdx = std::clamp (effSlot - 1, 0, maxZone - 1);
         const auto& pattern = track.patterns[static_cast<size_t> (patternIdx)];
         if (pattern.grid < 1 || pattern.grid > 64 || pattern.length < 1 || pattern.length > pattern.grid
             || pattern.subdivision < 1 || pattern.subdivision > 64) continue;
@@ -996,18 +1344,20 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
         const int activeLen = effectivePatternLength (pattern.length, pattern.grid, eff.loopStepsOverride);
         const double stepTicks = pattern.stepTicks();
         const double period = activeLen * stepTicks;
+        const double nominalStepSpacing = stepTicks / eff.rate;
+        const double maxHumanShiftTicks = std::min (14.0, nominalStepSpacing * 0.42);
         const bool inChoke = expandWindowForChoke
             && ((chokeParticipantMask & static_cast<uint16_t> (1u << static_cast<unsigned> (index))) != 0u);
         const double filterStart = inChoke ? (startTick - maxChokeShift) : startTick;
         const double filterEnd = inChoke ? (endTick + maxChokeShift) : endTick;
         const double trackShift = ((state.globalSwing != 0)
-                                    ? (72.0 * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
+                                    ? (maxSwingTicks * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
                                     : 0.0)
-                                + (eff.humanLoose > 0.0 ? (14.0 * eff.humanLoose) : 0.0)
+                                + (eff.humanLoose > 0.0 ? (maxHumanShiftTicks * eff.humanLoose) : 0.0)
                                 + 1e-3;
 
         for (int step = 0; step < activeLen; ++step) {
-            const int srcStep = (step + eff.rollStepOffset) % std::max (1, baseLen);
+            const int srcStep = resolveEffectiveSourceStep (step, baseLen, activeLen, eff);
             const auto eval = evaluateMacroStep (pattern.step (srcStep), step, activeLen, stepTicks,
                                                  track.midiNote, eff.densityDelta);
             if (! eval.fires) continue;
@@ -1026,28 +1376,41 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
                     const double hVel = deterministicUnitHash (static_cast<uint32_t> (cycle + 8192),
                                                                static_cast<uint32_t> (step + 13),
                                                                static_cast<uint32_t> (track.midiNote + 211));
-                    humanShift = (hTime * 2.0 - 1.0) * 14.0 * eff.humanLoose;
-                    // Never pull bar downbeats (0, 1152, 2304, ...) backwards across a bar/loop boundary:
-                    // avoids dropping Beat 1 at tick 0 and avoids loop-seam flams when looping N-bar clips.
-                    if (isNearMultiple (baseNominal, static_cast<double> (ticksPerBar)) && humanShift < 0.0)
+                    humanShift = (hTime * 2.0 - 1.0) * maxHumanShiftTicks * eff.humanLoose;
+                    // Never pull host bar downbeats (respecting actual time signature, e.g. 3/4, 5/8, 4/4) or
+                    // loop-start hits backwards across a bar/loop boundary, avoiding silent loop downbeats.
+                    const bool atBarDownbeat = isNearMultiple (baseNominal - safeBarOrigin, safeBarLen)
+                                            || isNearMultiple (baseNominal, static_cast<double> (ticksPerBar));
+                    const bool atLoopStart = validLoop && std::abs (baseNominal - ctx.loopStartTick) <= 1e-3;
+                    if ((atBarDownbeat || atLoopStart) && humanShift < 0.0)
                         humanShift = -humanShift * 0.5;
                     humanVelMul = 1.0 + (hVel * 2.0 - 1.0) * 0.18 * eff.humanLoose;
                 }
 
                 const int subCount = std::clamp (eval.ratchetCount, 1, 3);
-                const double subStepTicks = (stepTicks / eff.rate) / static_cast<double> (subCount);
+                const double subStepTicks = nominalStepSpacing / static_cast<double> (subCount);
                 for (int r = 0; r < subCount; ++r) {
                     const double nominal = baseNominal + r * subStepTicks;
-                    const int signedGlobal = track.invertSwingSign ? -state.globalSwing : state.globalSwing;
-                    const double on = nominal + grooveOffsetValue (signedGlobal, eff.groove, nominal)
-                                    + (r == 0 ? humanShift : humanShift * 0.5);
+                    double on = nominal + grooveOffsetValue (state.globalSwing, eff.groove, nominal, state.swingGrid)
+                              + (r == 0 ? humanShift : humanShift * 0.5);
+                    // Preserve loop ownership: hits nominally inside [loopStart, loopEnd) stay inside that loop,
+                    // while hits nominally outside never intrude across the loop seam.
+                    if (validLoop && eff.humanLoose > 0.0) {
+                        const bool nomInLoop = (nominal >= ctx.loopStartTick - 1e-6 && nominal < ctx.loopEndTick - 1e-6);
+                        if (nomInLoop)
+                            on = std::clamp (on, ctx.loopStartTick, std::max (ctx.loopStartTick, ctx.loopEndTick - 1e-4));
+                        else if (nominal < ctx.loopStartTick && on >= ctx.loopStartTick)
+                            continue;
+                        else if (nominal >= ctx.loopEndTick && on < ctx.loopEndTick)
+                            continue;
+                    }
                     if (on < filterStart || on >= filterEnd) continue;
                     const double rawGate = std::min (eff.gateTicks / eff.rate, 288.0);
                     const double gate = subCount > 1 ? std::max (4.0, std::min (rawGate, subStepTicks * 0.72)) : rawGate;
                     const float ratchetFade = subCount > 1 ? (1.0f - 0.14f * static_cast<float> (r)) : 1.0f;
                     const int velocity = computeFinalStepVelocity (
                         eff.velocity, track.modShape, eff.modAmount, track.midiNote,
-                        phase, period, pattern.velocityScale, eval.velocityFactor, ratchetFade, humanVelMul);
+                        phase, period, eff.velocityScale, eval.velocityFactor, ratchetFade, humanVelMul);
                     emit (OnsetEvent { on, nominal, gate, cycle, index, step, r, track.midiChannel, track.midiNote, velocity });
                 }
             }
@@ -1057,7 +1420,8 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
 } // namespace detail
 
 inline size_t renderOnsetsInto (const RenderState& state, double startTick, double endTick,
-                                OnsetEvent* out, size_t capacity, bool* truncated = nullptr) noexcept {
+                                OnsetEvent* out, size_t capacity, bool* truncated = nullptr,
+                                const RenderWindowContext& ctx = {}) noexcept {
     if (truncated != nullptr) *truncated = false;
     if (out == nullptr || capacity == 0 || endTick <= startTick) return 0;
 
@@ -1067,7 +1431,7 @@ inline size_t renderOnsetsInto (const RenderState& state, double startTick, doub
         if (state.tracks[static_cast<size_t> (i)].chokeMask != 0u) { anyChoke = true; break; }
 
     size_t countOut = 0;
-    detail::collectCandidateOnsets (state, startTick, endTick, anyChoke, [&] (const OnsetEvent& ev) noexcept {
+    detail::collectCandidateOnsets (state, startTick, endTick, anyChoke, ctx, [&] (const OnsetEvent& ev) noexcept {
         if (countOut < capacity) {
             out[countOut++] = ev;
         } else if (truncated != nullptr) {
@@ -1095,7 +1459,8 @@ inline size_t renderOnsetsInto (const RenderState& state, double startTick, doub
 }
 
 // Unbounded offline onset collector for MIDI file export and offline verification (never truncates).
-inline std::vector<OnsetEvent> renderOnsetsVector (const RenderState& state, double startTick, double endTick) {
+inline std::vector<OnsetEvent> renderOnsetsVector (const RenderState& state, double startTick, double endTick,
+                                                   const RenderWindowContext& ctx = {}) {
     std::vector<OnsetEvent> out;
     if (endTick <= startTick) return out;
 
@@ -1104,7 +1469,7 @@ inline std::vector<OnsetEvent> renderOnsetsVector (const RenderState& state, dou
     for (int i = 0; i < count; ++i)
         if (state.tracks[static_cast<size_t> (i)].chokeMask != 0u) { anyChoke = true; break; }
 
-    detail::collectCandidateOnsets (state, startTick, endTick, anyChoke, [&] (const OnsetEvent& ev) {
+    detail::collectCandidateOnsets (state, startTick, endTick, anyChoke, ctx, [&] (const OnsetEvent& ev) {
         out.push_back (ev);
     });
 
@@ -1126,18 +1491,33 @@ inline std::vector<OnsetEvent> renderOnsetsVector (const RenderState& state, dou
 }
 
 // Offline renderer using the exact same onset + same-note retrigger Note-Off lifecycle as real-time & MidiExporter.
-inline std::vector<Event> render (const State& state, double startTick, double endTick) {
+inline std::vector<Event> render (const State& state, double startTick, double endTick,
+                                  const RenderWindowContext& ctx = {}) {
     std::vector<Event> events;
     if (endTick <= startTick) return events;
 
     const auto renderState = toRenderState (state, PlaybackMode::gen);
     const double lookbackStart = std::max (0.0, startTick - 360.0);
-    const auto onsets = renderOnsetsVector (renderState, lookbackStart, endTick);
+    const auto onsets = renderOnsetsVector (renderState, lookbackStart, endTick, ctx);
 
     struct ActiveVoice { double offTick = 0.0; double nominalTick = 0.0; int trackIndex = 0; };
     std::map<std::pair<int, int>, ActiveVoice> active;
 
+    auto flushExpiredBefore = [&] (double upToTick) {
+        for (auto it = active.begin(); it != active.end(); ) {
+            if (it->second.offTick <= upToTick) {
+                if (it->second.offTick >= startTick && it->second.offTick < endTick)
+                    events.push_back ({ it->second.offTick, it->second.nominalTick, it->second.trackIndex,
+                                        it->first.first, it->first.second, 0, false });
+                it = active.erase (it);
+            } else {
+                ++it;
+            }
+        }
+    };
+
     for (const auto& ev : onsets) {
+        flushExpiredBefore (ev.absoluteTick);
         const auto key = std::make_pair (ev.channel, ev.note);
         if (auto it = active.find (key); it != active.end()) {
             const double prevOff = std::min (it->second.offTick, ev.absoluteTick);
@@ -1150,14 +1530,11 @@ inline std::vector<Event> render (const State& state, double startTick, double e
         active[key] = { ev.absoluteTick + std::max (1.0, ev.gateTicks), ev.nominalTick, ev.trackIndex };
     }
 
-    for (const auto& [key, voice] : active) {
-        if (voice.offTick >= startTick && voice.offTick < endTick)
-            events.push_back ({ voice.offTick, voice.nominalTick, voice.trackIndex, key.first, key.second, 0, false });
-    }
+    flushExpiredBefore (endTick);
 
+    // Preserve exact chronological insertion order for same-tick pairs (e.g. On A -> Off A -> On B).
     std::stable_sort (events.begin(), events.end(), [] (const auto& a, const auto& b) {
-        if (a.absoluteTick != b.absoluteTick) return a.absoluteTick < b.absoluteTick;
-        return ! a.noteOn && b.noteOn;
+        return a.absoluteTick < b.absoluteTick;
     });
     return events;
 }

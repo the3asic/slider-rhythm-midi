@@ -15,9 +15,29 @@ int main() {
     auto state = makeDefaultState();
     assert (state.trackCount == 4);
     assert (state.globalSwing == 0);
-    assert (state.tracks[0].slot == defaultTrackSlot && state.tracks[0].activeZones == 12 && state.tracks[0].groove == 100);
+    assert (state.swingGrid == SwingGrid::sixteenth);
+    assert (state.tracks[0].slot == defaultTrackSlot && state.tracks[0].activeZones == 12
+            && state.tracks[0].groove == 100 && state.tracks[0].modAmount == 0);
     assert (state.tracks[0].midiNote == 36 && state.tracks[1].midiNote == 38);
     assert (state.tracks[2].midiNote == 42 && state.tracks[3].midiNote == 46);
+
+    // Default Kick (Four on floor: 0,4,8,12), Snare (Backbeat 2/4: 4,12), and Open HH (Offbeat 8ths: 2,6,10,14)
+    // at 100% track swing must have ZERO timing drift across all 16TH Global Swing values (both early & late).
+    for (int gs : { -100, -50, -25, 0, 25, 50, 100 }) {
+        auto kit = makeDefaultState();
+        kit.globalSwing = gs;
+        const auto evs = render (kit, 0, ticksPerBar);
+        std::vector<double> kickTicks, snareTicks, openHhTicks;
+        for (const auto& e : evs) {
+            if (! e.noteOn) continue;
+            if (e.trackIndex == 0) kickTicks.push_back (e.absoluteTick);
+            else if (e.trackIndex == 1) snareTicks.push_back (e.absoluteTick);
+            else if (e.trackIndex == 3) openHhTicks.push_back (e.absoluteTick);
+        }
+        assert ((kickTicks == std::vector<double> { 0.0, 288.0, 576.0, 864.0 }));
+        assert ((snareTicks == std::vector<double> { 288.0, 864.0 }));
+        assert ((openHhTicks == std::vector<double> { 144.0, 432.0, 720.0, 1008.0 }));
+    }
 
     // Slot 0 = EMPTY (live silent floor): emits 0 notes and does NOT choke Closed HH.
     {
@@ -39,6 +59,7 @@ int main() {
     }
 
     // Swing on Closed HH must not immediately choke a same-grid Open HH hit.
+    state.swingGrid = SwingGrid::eighth;
     state.globalSwing = 10;
     state.tracks[2].groove = 100;
     state.tracks[3].groove = 0;
@@ -53,6 +74,7 @@ int main() {
     for (const auto& event : afterSameGridHit)
         assert (! (event.trackIndex == 2 && ! event.noteOn && std::abs (event.nominalTick - 432.0) < 1e-6));
 
+    state.swingGrid = SwingGrid::sixteenth;
     state.globalSwing = 0;
     state.tracks[0].rate = 2.0;
     events = render (state, 0, ticksPerBar);
@@ -92,62 +114,94 @@ int main() {
             onsets.push_back (event.absoluteTick);
     assert ((onsets == std::vector<double> { 0, 72, 63 * 72, 64 * 72, 65 * 72 }));
 
-    // Global Swing x per-track Swing % monotonic piecewise-linear warp across all grids.
-    for (int globalSwingVal : { -100, -50, 50, 100 }) {
-        for (int gridSize : { 12, 16, 32, 48, 64 }) {
-            State swung;
-            swung.trackCount = 1;
-            swung.globalSwing = globalSwingVal;
-            swung.tracks[0].slot = 1;
-            swung.tracks[0].groove = 100;
-            Pattern dense;
-            dense.name = "All steps";
-            dense.grid = dense.length = dense.subdivision = gridSize;
-            for (int s = 0; s < gridSize; ++s) dense.steps[static_cast<size_t> (s)] = true;
-            swung.tracks[0].patterns[0] = dense;
-            std::vector<double> hits;
-            for (const auto& event : render (swung, 0, ticksPerBar))
-                if (event.noteOn) hits.push_back (event.absoluteTick);
-            assert (static_cast<int> (hits.size()) == gridSize);
-            for (size_t i = 1; i < hits.size(); ++i)
-                assert (hits[i] > hits[i - 1] + 1e-6);
-            if (globalSwingVal == 100 && gridSize == 32) {
-                assert (std::abs (hits[4] - 216.0) < 1e-6);
-                assert (std::abs (hits[5] - 234.0) < 1e-6);
-            }
-            if (globalSwingVal == 100 && gridSize == 16) {
-                assert (std::abs (hits[2] - 216.0) < 1e-6);
-                assert (std::abs (hits[3] - 252.0) < 1e-6);
+    // Global Swing (negative=early pull, positive=late swing) x SwingGrid (16TH/8TH)
+    // monotonic piecewise-linear warp across all grids.
+    for (SwingGrid sg : { SwingGrid::sixteenth, SwingGrid::eighth }) {
+        for (int globalSwingVal : { -100, -50, 50, 100 }) {
+            for (int gridSize : { 12, 16, 32, 48, 64 }) {
+                State swung;
+                swung.trackCount = 1;
+                swung.globalSwing = globalSwingVal;
+                swung.swingGrid = sg;
+                swung.tracks[0].slot = 1;
+                swung.tracks[0].groove = 100;
+                Pattern dense;
+                dense.name = "All steps";
+                dense.grid = dense.length = dense.subdivision = gridSize;
+                for (int s = 0; s < gridSize; ++s) dense.steps[static_cast<size_t> (s)] = true;
+                swung.tracks[0].patterns[0] = dense;
+                std::vector<double> hits;
+                for (const auto& event : render (swung, 0, ticksPerBar))
+                    if (event.noteOn) hits.push_back (event.absoluteTick);
+                assert (static_cast<int> (hits.size()) == gridSize);
+                for (size_t i = 1; i < hits.size(); ++i)
+                    assert (hits[i] > hits[i - 1] + 1e-6);
+                if (sg == SwingGrid::sixteenth && gridSize == 16) {
+                    assert (std::abs (hits[0] - 0.0) < 1e-6);
+                    assert (std::abs (hits[2] - 144.0) < 1e-6);
+                    if (globalSwingVal == 100) {
+                        assert (std::abs (hits[1] - 108.0) < 1e-6); // late +36 (75%)
+                        assert (std::abs (hits[3] - 252.0) < 1e-6);
+                    } else if (globalSwingVal == -100) {
+                        assert (std::abs (hits[1] - 36.0) < 1e-6);  // early -36 (25%)
+                        assert (std::abs (hits[3] - 180.0) < 1e-6);
+                    }
+                }
+                if (sg == SwingGrid::eighth && globalSwingVal == 100 && gridSize == 32) {
+                    assert (std::abs (hits[4] - 216.0) < 1e-6);
+                    assert (std::abs (hits[5] - 234.0) < 1e-6);
+                }
+                if (sg == SwingGrid::eighth && gridSize == 16) {
+                    if (globalSwingVal == 100) {
+                        assert (std::abs (hits[2] - 216.0) < 1e-6);
+                        assert (std::abs (hits[3] - 252.0) < 1e-6);
+                    } else if (globalSwingVal == -100) {
+                        assert (std::abs (hits[2] - 72.0) < 1e-6);
+                        assert (std::abs (hits[3] - 180.0) < 1e-6);
+                    }
+                }
             }
         }
     }
 
-    // Per-track Swing % scales globalSwing cleanly (100% = full, 50% = half, 0% = straight).
+    // Per-track Swing % scales globalSwing cleanly for both late (+) and early (-) pull.
     {
         State scaled;
         scaled.trackCount = 3;
+        scaled.swingGrid = SwingGrid::sixteenth;
         scaled.globalSwing = 100;
         for (int t = 0; t < 3; ++t) {
             scaled.tracks[static_cast<size_t> (t)].slot = 1;
-            scaled.tracks[static_cast<size_t> (t)].patterns[0] = makePattern ("Off", 16, { 2 }); // nominal 144
+            scaled.tracks[static_cast<size_t> (t)].patterns[0] = makePattern ("Off16", 16, { 1 }); // nominal 72
         }
-        scaled.tracks[0].groove = 100; // +72 -> 216
-        scaled.tracks[1].groove = 50;  // +36 -> 180
-        scaled.tracks[2].groove = 0;   // +0  -> 144
-        const auto evs = render (scaled, 0, ticksPerBar);
+        scaled.tracks[0].groove = 100; // +36 -> 108
+        scaled.tracks[1].groove = 50;  // +18 -> 90
+        scaled.tracks[2].groove = 0;   // +0  -> 72
+        auto evs = render (scaled, 0, ticksPerBar);
         std::array<double, 3> times { -1.0, -1.0, -1.0 };
         for (const auto& e : evs)
             if (e.noteOn && times[static_cast<size_t> (e.trackIndex)] < 0.0)
                 times[static_cast<size_t> (e.trackIndex)] = e.absoluteTick;
-        assert (std::abs (times[0] - 216.0) < 1e-6);
-        assert (std::abs (times[1] - 180.0) < 1e-6);
-        assert (std::abs (times[2] - 144.0) < 1e-6);
+        assert (std::abs (times[0] - 108.0) < 1e-6);
+        assert (std::abs (times[1] - 90.0) < 1e-6);
+        assert (std::abs (times[2] - 72.0) < 1e-6);
+
+        scaled.globalSwing = -100; // early pull: -36 -> 36, -18 -> 54, 0 -> 72
+        evs = render (scaled, 0, ticksPerBar);
+        times.fill (-1.0);
+        for (const auto& e : evs)
+            if (e.noteOn && times[static_cast<size_t> (e.trackIndex)] < 0.0)
+                times[static_cast<size_t> (e.trackIndex)] = e.absoluteTick;
+        assert (std::abs (times[0] - 36.0) < 1e-6);
+        assert (std::abs (times[1] - 54.0) < 1e-6);
+        assert (std::abs (times[2] - 72.0) < 1e-6);
     }
 
     // Host-timeline swing aligns hits across different track rates at shared nominal ticks.
     {
         State crossRate;
         crossRate.trackCount = 2;
+        crossRate.swingGrid = SwingGrid::eighth;
         crossRate.globalSwing = 100;
         crossRate.tracks[0].slot = 1;
         crossRate.tracks[0].rate = 0.5;
@@ -250,8 +304,8 @@ int main() {
         const int baseHits = countOns (render (mState, 0, ticksPerBar), 0);
         assert (baseHits == 8);
 
-        // BUILD: 0% unchanged, 95% shortens to 1-step & doubles rate -> 32 hits at higher velocity.
-        mState.tracks[0].macroMode = MacroMode::build;
+        // BUILD preset (5 zones): 0% unchanged, 95% shortens to 1-step & reaches 2x -> 32 hits at high velocity.
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::build);
         mState.tracks[0].macroValue = 0;
         assert (countOns (render (mState, 0, ticksPerBar), 0) == 8);
         mState.tracks[0].macroValue = 95;
@@ -260,40 +314,88 @@ int main() {
         for (const auto& e : buildEvs)
             if (e.noteOn) assert (e.velocity >= 115);
 
-        // DENSITY: 50 neutral (8 hits), 10 thinned (<8, >=1), 92 ghost+ratchet (>8).
-        mState.tracks[0].macroMode = MacroMode::density;
-        mState.tracks[0].macroValue = 50;
+        // DENSITY- / DENSITY+ unipolar presets: 0% neutral (8 hits), DENSITY- thins (<8, >=1), DENSITY+ adds ghost+ratchet (>8).
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::densityDn);
+        mState.tracks[0].macroValue = 0;
         assert (countOns (render (mState, 0, ticksPerBar), 0) == 8);
-        mState.tracks[0].macroValue = 10;
+        mState.tracks[0].macroValue = 80;
         const int thinHits = countOns (render (mState, 0, ticksPerBar), 0);
         assert (thinHits >= 1 && thinHits < 8);
-        mState.tracks[0].macroValue = 92;
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::densityUp);
+        mState.tracks[0].macroValue = 85;
         const int denseHits = countOns (render (mState, 0, ticksPerBar), 0);
         assert (denseHits > 8);
 
-        // ROLL: 0 neutral, 52 = 3-step polyrhythm, 95 = 2x 1-step roll (32 hits).
-        mState.tracks[0].macroMode = MacroMode::roll;
+        // ROLL preset (2 zones with 0..5% deadzone): 0..5% neutral, 95% = 2x 1-step roll (32 hits).
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::roll);
         mState.tracks[0].macroValue = 0;
+        assert (countOns (render (mState, 0, ticksPerBar), 0) == 8);
+        mState.tracks[0].macroValue = 5; // inside deadzone edge
         assert (countOns (render (mState, 0, ticksPerBar), 0) == 8);
         mState.tracks[0].macroValue = 95;
         assert (countOns (render (mState, 0, ticksPerBar), 0) == 32);
 
-        // HUMAN: 0 tightens swing to 0%, 100 loosens timing deterministically.
+        // TIGHTEN & HUMANIZE unipolar presets: 0% unchanged, 100% tightens swing to 0% or loosens humanize deterministically.
         mState.globalSwing = 80;
         mState.tracks[0].groove = 100;
-        mState.tracks[0].macroMode = MacroMode::human;
-        mState.tracks[0].macroValue = 0;
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::tighten);
+        mState.tracks[0].macroValue = 100;
         const auto tightEff = computeEffectiveTrack (mState.tracks[0], 16, 16);
         assert (tightEff.groove == 0 && tightEff.humanLoose == 0.0);
+        applyMacroZonePreset (mState.tracks[0], MacroZonePreset::humanize);
         mState.tracks[0].macroValue = 100;
         const auto looseEff = computeEffectiveTrack (mState.tracks[0], 16, 16);
         assert (looseEff.humanLoose > 0.9);
         assert (countOns (render (mState, 0, ticksPerBar), 0) == 8);
 
-        // Direct velocity override
-        mState.tracks[0].macroMode = MacroMode::velocity;
-        mState.tracks[0].macroValue = 100;
-        assert (computeEffectiveTrack (mState.tracks[0], 16, 16).velocity == 127);
+        // Multi-zone deadzone + 8-zone + sequential chaining + SLOT / VSCL / GATE tests!
+        auto& zt = mState.tracks[0];
+        zt.velocity = 60;
+        zt.modAmount = 10;
+        zt.groove = 20;
+        zt.gateTicks = 24.0;
+        zt.rate = 1.0;
+        zt.slot = 1;
+        zt.patterns[0].velocityScale = 1.0f;
+        zt.macroZoneCount = 8;
+        zt.macroZones = {{
+            { 20, 60, MacroTarget::velocity, 120 },  // deadzone 0..20%, ramp 60->120 across 20..60%, hold 120 above 60%
+            { 60, 100, MacroTarget::velocity, 40 },  // chains from 120 down to 40 across 60..100%!
+            { 10, 50, MacroTarget::modAmount, 90 },
+            { 25, 75, MacroTarget::swing, 100 },
+            { 30, 80, MacroTarget::gate, 6 },        // 3/16 = 216 ticks
+            { 40, 80, MacroTarget::velScale, 180 },  // 1.8x
+            { 50, 90, MacroTarget::slot, 5 },
+            { 70, 70, MacroTarget::rate, 3 }         // step switch at 70%: instant 2x!
+        }};
+
+        // Inside deadzone (15%): velocity untouched (60), slot untouched (1), rate untouched (1.0)
+        zt.macroValue = 15;
+        auto e15 = computeEffectiveTrackForPattern (zt, zt.patterns[0]);
+        assert (e15.velocity == 60 && e15.slot == 1 && std::abs (e15.rate - 1.0) < 1e-6);
+
+        // Midpoint of Zone 1 (40%): velocity = 90 (halfway 60..120), rate still 1.0 (< 70%)
+        zt.macroValue = 40;
+        auto e40 = computeEffectiveTrackForPattern (zt, zt.patterns[0]);
+        assert (e40.velocity == 90 && e40.slot == 1 && std::abs (e40.rate - 1.0) < 1e-6);
+
+        // Peak of Zone 1 / start of Zone 2 (60%): velocity = 120
+        zt.macroValue = 60;
+        auto e60 = computeEffectiveTrackForPattern (zt, zt.patterns[0]);
+        assert (e60.velocity == 120 && e60.modAmount == 90);
+
+        // Step switch at 70%: rate jumps to 2x, velocity starts descending (120 -> 40, 25% = 100), slot midway (1 -> 5, 50% = 3)
+        zt.macroValue = 70;
+        auto e70 = computeEffectiveTrackForPattern (zt, zt.patterns[0]);
+        assert (e70.velocity == 100 && std::abs (e70.rate - 2.0) < 1e-6 && e70.slot == 3);
+
+        // Full 100%: all 8 zones held at their destinations
+        zt.macroValue = 100;
+        auto e100 = computeEffectiveTrackForPattern (zt, zt.patterns[0]);
+        assert (e100.velocity == 40 && e100.modAmount == 90 && e100.groove == 100
+                && std::abs (e100.gateTicks - 216.0) < 1e-6
+                && std::abs (e100.velocityScale - 1.8f) < 1e-4f
+                && e100.slot == 5 && std::abs (e100.rate - 2.0) < 1e-6);
     }
 
     // Regression: semantic zone preservation on activeZones / preset change (MID never spills into TOP).
@@ -308,23 +410,22 @@ int main() {
         assert (remapSlotForConfigChange (0, 12, EndZoneMode::block, EndZoneMode::thru, 4, EndZoneMode::off, EndZoneMode::thru) == 1);
     }
 
-    // Regression: BUILD / ROLL on sparse Backbeat Snare ({4, 12}) anchors onto first active step instead of going silent,
-    // and 3x base rate doubles cleanly to 6x.
+    // Regression: BUILD / ROLL on sparse Backbeat Snare ({4, 12}) anchors onto first active step instead of going silent.
     {
         auto snareBuild = makeDefaultState();
         snareBuild.trackCount = 2;
         snareBuild.tracks[0].muted = true;
         snareBuild.tracks[1].slot = defaultTrackSlot; // Backbeat 2/4: steps {4, 12} (step 0 is empty!)
-        snareBuild.tracks[1].macroMode = MacroMode::build;
+        applyMacroZonePreset (snareBuild.tracks[1], MacroZonePreset::build);
         snareBuild.tracks[1].macroValue = 95; // 1-step 2x climax roll
         const auto buildSnareEvs = render (snareBuild, 0, ticksPerBar);
         assert (countOns (buildSnareEvs, 1) == 32);
 
-        snareBuild.tracks[1].macroMode = MacroMode::roll;
-        snareBuild.tracks[1].macroValue = 95;
-        snareBuild.tracks[1].rate = 3.0; // Base 3x doubled -> 6x (96 hits per bar)
+        applyMacroZonePreset (snareBuild.tracks[1], MacroZonePreset::roll);
+        snareBuild.tracks[1].macroZones[1].targetValue = 4; // 3x rate zone -> 48 hits/bar
+        snareBuild.tracks[1].macroValue = 100;
         const auto roll3xEvs = render (snareBuild, 0, ticksPerBar);
-        assert (countOns (roll3xEvs, 1) == 96);
+        assert (countOns (roll3xEvs, 1) == 48);
     }
 
     // Regression: DENSITY thinning respects actual quarter-beat ticks on 12-grid triplet patterns.
@@ -342,7 +443,7 @@ int main() {
         humanState.trackCount = 1;
         humanState.tracks[0].slot = 1;
         humanState.tracks[0].patterns[0] = makePattern ("One", 16, { 0 });
-        humanState.tracks[0].macroMode = MacroMode::human;
+        applyMacroZonePreset (humanState.tracks[0], MacroZonePreset::humanize);
         humanState.tracks[0].macroValue = 100;
         for (int noteNum = 35; noteNum <= 50; ++noteNum) {
             humanState.tracks[0].midiNote = noteNum;
@@ -425,28 +526,21 @@ int main() {
         t0.rate = 1.0;
         t0.groove = 75;
         t0.modAmount = 42;
-        assert (neutralMacroValueForTrack (MacroMode::rate, t0) == 50);
-        assert (neutralMacroValueForTrack (MacroMode::swing, t0) == 75);
-        assert (neutralMacroValueForTrack (MacroMode::modAmount, t0) == 42);
-        t0.macroMode = MacroMode::velocity;
-        t0.macroValue = neutralMacroValueForTrack (MacroMode::velocity, t0);
-        const auto effVel = computeEffectiveTrackForPattern (t0, t0.patterns[0]);
-        assert (std::abs (effVel.velocity - 100) <= 1);
-        t0.macroMode = MacroMode::rate;
-        t0.macroValue = neutralMacroValueForTrack (MacroMode::rate, t0);
-        const auto effRate = computeEffectiveTrackForPattern (t0, t0.patterns[0]);
-        assert (std::abs (effRate.rate - 1.0) < 1e-6);
+        // Default state has 1 zone (0..100%, none), macroValue = 0: track params strictly unchanged at 0%!
+        assert (t0.macroZoneCount == 1 && t0.macroZones[0].startPct == 0 && t0.macroZones[0].endPct == 100
+                && t0.macroZones[0].target == MacroTarget::none && t0.macroValue == 0);
+        t0.macroZones[0] = { 0, 100, MacroTarget::velocity, 127 };
+        t0.macroValue = 0;
+        assert (computeEffectiveTrackForPattern (t0, t0.patterns[0]).velocity == 100);
+        t0.macroValue = 100;
+        assert (computeEffectiveTrackForPattern (t0, t0.patterns[0]).velocity == 127);
 
-        // M9: -> LOOP neutral macro value round-trips exactly for every value 0..64 without clamping >16.
-        t0.macroMode = MacroMode::loopSteps;
+        // Macro -> LOOP expanding past pattern length (LEN=4 -> LOOP=12) works cleanly!
+        t0.patterns[0].length = 4;
         t0.loopStepsOverride = 0;
-        assert (neutralMacroValueForTrack (MacroMode::loopSteps, t0) == 0);
-        for (int n = 1; n <= 64; ++n) {
-            t0.loopStepsOverride = n;
-            t0.macroValue = neutralMacroValueForTrack (MacroMode::loopSteps, t0);
-            const auto effLoop = computeEffectiveTrackForPattern (t0, t0.patterns[0]);
-            assert (effLoop.loopStepsOverride == n);
-        }
+        t0.macroZones[0] = { 0, 100, MacroTarget::loopSteps, 12 };
+        t0.macroValue = 100;
+        assert (computeEffectiveTrackForPattern (t0, t0.patterns[0]).loopStepsOverride == 12);
     }
 
     // M4: Choke graph topological + source-SCC solver:
@@ -489,33 +583,24 @@ int main() {
                 && countOns (tailEvs, 2) == 0 && countOns (tailEvs, 3) == 1);
     }
 
-    // M6: invertSwingSign preserves opposite-direction per-track swing from migrated v1-v3 projects.
+    // Early pull (-100) and late swing (+100) on 16TH vs 8TH base grid stay strictly symmetric around 50%.
     {
-        State mixed;
-        mixed.trackCount = 2;
-        mixed.globalSwing = 100; // +100 = 8th swing (+72 at tick 144)
-        mixed.tracks[0].slot = 1;
-        mixed.tracks[0].groove = 100;
-        mixed.tracks[0].invertSwingSign = false;
-        mixed.tracks[0].patterns[0] = makePattern ("Off8", 16, { 2 }); // nominal 144 -> 216
-        mixed.tracks[1].slot = 1;
-        mixed.tracks[1].groove = 100;
-        mixed.tracks[1].invertSwingSign = true; // -100 = 16th shuffle (+36 at tick 72)
-        mixed.tracks[1].patterns[0] = makePattern ("Off16", 16, { 1 }); // nominal 72 -> 108
-        const auto evs = render (mixed, 0, ticksPerBar);
-        double t0 = -1.0, t1 = -1.0;
-        for (const auto& e : evs) {
-            if (e.noteOn && e.trackIndex == 0 && t0 < 0.0) t0 = e.absoluteTick;
-            if (e.noteOn && e.trackIndex == 1 && t1 < 0.0) t1 = e.absoluteTick;
-        }
-        assert (std::abs (t0 - 216.0) < 1e-6);
-        assert (std::abs (t1 - 108.0) < 1e-6);
+        assert (std::abs (grooveOffsetValue (+100, 100, 72.0, SwingGrid::sixteenth) - (+36.0)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (-100, 100, 72.0, SwingGrid::sixteenth) - (-36.0)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (+100, 100, 144.0, SwingGrid::sixteenth)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (-100, 100, 144.0, SwingGrid::sixteenth)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (+100, 100, 144.0, SwingGrid::eighth) - (+72.0)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (-100, 100, 144.0, SwingGrid::eighth) - (-72.0)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (+100, 100, 288.0, SwingGrid::eighth)) < 1e-6);
+        assert (std::abs (grooveOffsetValue (-100, 100, 288.0, SwingGrid::eighth)) < 1e-6);
     }
 
-    // L-5: Choke candidate window covers full +72 swing plus opposite -14 HUMAN separation (up to 100 ticks).
+    // L-5: Choke candidate window covers full ±72 swing plus opposite ∓14 HUMAN separation (up to 100 ticks),
+    // with explicit positive control proving Track 0 WOULD fire without choke (both late +100 and early -100).
     {
         State boundary;
         boundary.trackCount = 2;
+        boundary.swingGrid = SwingGrid::eighth;
         boundary.globalSwing = 100;
         boundary.tracks[0].slot = 1;
         boundary.tracks[0].groove = 100; // +72 swing at nominal 144 -> absolute 216
@@ -523,15 +608,130 @@ int main() {
         boundary.tracks[0].patterns[0] = makePattern ("Off8", 16, { 2 });
         boundary.tracks[1].slot = 1;
         boundary.tracks[1].groove = 0;   // 0 swing at nominal 144
-        boundary.tracks[1].macroMode = MacroMode::human;
+        applyMacroZonePreset (boundary.tracks[1], MacroZonePreset::humanize);
         boundary.tracks[1].macroValue = 100; // up to -14 human shift -> absolute >= 130 (<= 86..100 ticks before track 0)
-        boundary.tracks[1].chokeMask = static_cast<uint16_t> (1u << 0);
+        boundary.tracks[1].chokeMask = 0;
         boundary.tracks[1].patterns[0] = makePattern ("Off8", 16, { 2 });
-        // Split segment right at 210 so track 1 falls before 210 and track 0 falls at 216.
+        // Positive control: without choke, Track 0 must fire inside [210, 225).
+        const auto rsNoChoke = toRenderState (boundary, PlaybackMode::gen);
+        const auto segNoChoke = renderOnsetsVector (rsNoChoke, 210.0, 225.0);
+        bool sawTrack0Unchoked = false;
+        for (const auto& ev : segNoChoke)
+            if (ev.trackIndex == 0) sawTrack0Unchoked = true;
+        assert (sawTrack0Unchoked);
+
+        // With choke enabled on Track 1 -> Track 0, Track 0 is suppressed across the segment boundary.
+        boundary.tracks[1].chokeMask = static_cast<uint16_t> (1u << 0);
         const auto rs = toRenderState (boundary, PlaybackMode::gen);
         const auto seg = renderOnsetsVector (rs, 210.0, 225.0);
         for (const auto& ev : seg)
             assert (ev.trackIndex != 0);
+    }
+
+    // Swarm 2 P0: HUMAN 100% in 3/4 loop [864, 1728) never shifts Beat 1 behind loopStartTick and drops it.
+    {
+        auto h34 = makeDefaultState();
+        h34.trackCount = 1;
+        h34.tracks[0].slot = 1;
+        h34.tracks[0].patterns[0] = makePattern ("3/4 One", 16, { 0 });
+        h34.tracks[0].patterns[0].length = 12; // 3 beats = 864 ticks
+        applyMacroZonePreset (h34.tracks[0], MacroZonePreset::humanize);
+        h34.tracks[0].macroValue = 100;
+        RenderWindowContext ctx34;
+        ctx34.barLengthTicks = 864.0;
+        ctx34.barOriginTick = 0.0;
+        ctx34.hasLoopBounds = true;
+        ctx34.loopStartTick = 864.0;
+        ctx34.loopEndTick = 1728.0;
+        for (int noteNum = 35; noteNum <= 60; ++noteNum) {
+            h34.tracks[0].midiNote = noteNum;
+            const auto rs = toRenderState (h34, PlaybackMode::gen);
+            const auto evs = renderOnsetsVector (rs, 864.0, 1728.0, ctx34);
+            assert (evs.size() == 1);
+            assert (evs[0].absoluteTick >= 864.0 && evs[0].absoluteTick < 1728.0);
+        }
+    }
+
+    // Swarm 2 P1: HUMAN 100% on 64-step 3x dense pattern stays strictly ordered with zero step swaps.
+    {
+        auto denseHuman = makeDefaultState();
+        denseHuman.trackCount = 1;
+        denseHuman.tracks[0].slot = 1;
+        denseHuman.tracks[0].rate = 3.0;
+        applyMacroZonePreset (denseHuman.tracks[0], MacroZonePreset::humanize);
+        denseHuman.tracks[0].macroValue = 100;
+        auto& pat = denseHuman.tracks[0].patterns[0];
+        pat.grid = pat.subdivision = pat.length = 64;
+        pat.steps.fill (true);
+        const auto evs = render (denseHuman, 0.0, ticksPerBar);
+        std::vector<double> ons;
+        for (const auto& e : evs)
+            if (e.noteOn) ons.push_back (e.absoluteTick);
+        assert (ons.size() == 192);
+        for (size_t i = 1; i < ons.size(); ++i)
+            assert (ons[i] > ons[i - 1] + 1e-6);
+    }
+
+    // Swarm 2 P1: Macro -> LOOP (MacroMode::loopSteps) matches manual loopStepsOverride exactly even when step 0 is empty!
+    {
+        auto manual = makeDefaultState();
+        manual.trackCount = 1;
+        manual.tracks[0].slot = 1;
+        manual.tracks[0].patterns[0] = makePattern ("Backbeat", 16, { 4, 12 });
+        manual.tracks[0].loopStepsOverride = 8;
+
+        auto macroLoop = manual;
+        macroLoop.tracks[0].loopStepsOverride = 0;
+        macroLoop.tracks[0].macroZoneCount = 1;
+        macroLoop.tracks[0].macroZones[0] = { 0, 100, MacroTarget::loopSteps, 8 };
+        macroLoop.tracks[0].macroValue = 100;
+
+        const auto evManual = render (manual, 0.0, ticksPerBar);
+        const auto evMacro = render (macroLoop, 0.0, ticksPerBar);
+        assert (evManual.size() == evMacro.size());
+        for (size_t i = 0; i < evManual.size(); ++i) {
+            assert (evManual[i].noteOn == evMacro[i].noteOn);
+            assert (std::abs (evManual[i].absoluteTick - evMacro[i].absoluteTick) < 1e-6);
+        }
+    }
+
+    // Swarm 2 P2: Offline render() same-tick order: Note Off of step 0 strictly precedes Note On of step 1 at tick 72.
+    {
+        auto leg = makeDefaultState();
+        leg.trackCount = 1;
+        leg.tracks[0].slot = 1;
+        leg.tracks[0].gateTicks = 72.0; // exact 16th-step spacing
+        leg.tracks[0].patterns[0] = makePattern ("Adjacent", 16, { 0, 1 });
+        const auto evs = render (leg, 0.0, 200.0);
+        assert (evs.size() == 4);
+        assert (evs[0].noteOn && std::abs (evs[0].absoluteTick - 0.0) < 1e-6);
+        assert (! evs[1].noteOn && std::abs (evs[1].absoluteTick - 72.0) < 1e-6);
+        assert (evs[2].noteOn && std::abs (evs[2].absoluteTick - 72.0) < 1e-6);
+        assert (! evs[3].noteOn && std::abs (evs[3].absoluteTick - 144.0) < 1e-6);
+    }
+
+    // Wave 1: AD2 Standard Sidestick note is 42 (not 44 RimClick) and Flexi 1 is 47;
+    // UpstreamCompatibility migrateLegacyGrooves inspects all 16 tracks including hidden tracks.
+    {
+        auto ad2 = makeDefaultState();
+        drummaps::apply (ad2, drummaps::Preset::ad2Standard);
+        bool foundSidestick42 = false;
+        bool foundFlexi47 = false;
+        for (int i = 0; i < ad2.trackCount; ++i) {
+            if (ad2.tracks[static_cast<size_t> (i)].name == "SIDESTICK")
+                foundSidestick42 = (ad2.tracks[static_cast<size_t> (i)].midiNote == 42);
+            if (ad2.tracks[static_cast<size_t> (i)].name == "FLEXI 1")
+                foundFlexi47 = (ad2.tracks[static_cast<size_t> (i)].midiNote == 47);
+        }
+        assert (foundSidestick42 && foundFlexi47);
+
+        std::array<int, maxTracks> hiddenGrooves {};
+        hiddenGrooves.fill (50);
+        hiddenGrooves[0] = 75; // +50 visible
+        hiddenGrooves[6] = 25; // -50 hidden (> trackCount=4)
+        const auto gmHidden = upstreamcompat::migrateLegacyGrooves (hiddenGrooves, 4);
+        assert (gmHidden.hasMixedSigns);
+        assert (gmHidden.signedPerTrackGroove[6] == -50);
     }
 
     std::cout << "Sequencer engine checks passed\n";

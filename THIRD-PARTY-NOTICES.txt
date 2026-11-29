@@ -1,0 +1,21 @@
+Third-Party Software and Font Notices — Slider Rhythm MIDI
+
+1. JUCE 9.0.2
+   Copyright (c) Raw Material Software Limited
+   License: GNU Affero General Public License v3.0 (AGPL-3.0-only) / Commercial
+   Source: https://github.com/juce-framework/JUCE (commit 72782788ce18c2d4d760b28e0921d6ffc6431102)
+   See LICENSE in the repository root for the full AGPL-3.0-only text.
+
+2. Steinberg VST3 Plug-In SDK (embedded via JUCE VST3 wrapper)
+   VST is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries.
+   VST3 SDK headers are distributed under the MIT License (via JUCE 9.x).
+
+3. Geist Font (Geist-Medium.ttf)
+   Copyright 2026 The Geist Project Authors
+   License: SIL Open Font License 1.1
+   See Assets/Fonts/Geist-OFL.txt (bundled under licenses/Geist-OFL.txt).
+
+4. Spleen Bitmap Font
+   Copyright (c) 2018-2026 Frederic Cambus
+   License: BSD 2-Clause License
+   See Assets/Fonts/Spleen-BSD2.txt (bundled under licenses/Spleen-BSD2.txt).

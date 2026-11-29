@@ -8,7 +8,11 @@ if(DEFINED JUCE_DIR)
     add_subdirectory("${JUCE_DIR}" "${CMAKE_BINARY_DIR}/juce")
 else()
     include(FetchContent)
-    FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 9.0.2 GIT_SHALLOW TRUE)
+    # Pinned to exact JUCE 9.0.2 release commit for reproducible builds.
+    FetchContent_Declare(JUCE
+        GIT_REPOSITORY https://github.com/juce-framework/JUCE.git
+        GIT_TAG 72782788ce18c2d4d760b28e0921d6ffc6431102
+        GIT_SHALLOW TRUE)
     FetchContent_MakeAvailable(JUCE)
 endif()
 
@@ -53,6 +57,7 @@ juce_add_plugin(SliderRhythmMidi
     IS_MIDI_EFFECT TRUE
     NEEDS_MIDI_INPUT TRUE
     NEEDS_MIDI_OUTPUT TRUE
+    EDITOR_WANTS_KEYBOARD_FOCUS FALSE
     VST3_CATEGORIES Instrument
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
@@ -66,12 +71,16 @@ set_target_properties(SliderRhythmFonts PROPERTIES POSITION_INDEPENDENT_CODE TRU
 target_sources(SliderRhythmMidi PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)
 target_include_directories(SliderRhythmMidi PRIVATE Source)
 target_compile_definitions(SliderRhythmMidi PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
+target_compile_options(SliderRhythmMidi PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/W4>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
 target_link_libraries(SliderRhythmMidi PUBLIC SliderRhythmFonts PRIVATE juce::juce_audio_utils juce::juce_gui_extra)
 
-# Distribute embedded font license texts inside every plugin bundle and seal macOS ad-hoc signatures afterward.
+# Distribute embedded font & third-party license texts inside every plugin bundle and seal macOS ad-hoc signatures afterward.
 set(_slider_font_licenses
     "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Geist-OFL.txt"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Spleen-BSD2.txt")
+    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Spleen-BSD2.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/THIRD-PARTY-NOTICES.txt")
 foreach(_fmt_target IN ITEMS SliderRhythmMidi_VST3 SliderRhythmMidi_AU SliderRhythmMidi_Standalone)
     if(TARGET ${_fmt_target})
         get_target_property(_slider_artefact ${_fmt_target} JUCE_PLUGIN_ARTEFACT_FILE)
@@ -103,11 +112,14 @@ if(SLIDER_BUILD_MIDI_LEARN_TESTS)
     enable_testing()
     add_executable(SliderRhythmSequencerTests tests/SequencerEngineTests.cpp)
     target_compile_options(SliderRhythmSequencerTests PRIVATE
-        $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>
-        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-UNDEBUG>)
+        $<$<CXX_COMPILER_ID:MSVC>:/W4 /UNDEBUG>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra -UNDEBUG>)
     add_test(NAME sequencer COMMAND SliderRhythmSequencerTests)
     add_executable(SliderRhythmMidiLearnTests tests/MidiLearnTests.cpp)
     target_include_directories(SliderRhythmMidiLearnTests PRIVATE Source)
+    target_compile_options(SliderRhythmMidiLearnTests PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:/W4>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
     target_link_libraries(SliderRhythmMidiLearnTests PRIVATE SliderRhythmMidi juce::juce_audio_utils juce::juce_gui_extra)
     add_test(NAME midi-learn-and-presets COMMAND SliderRhythmMidiLearnTests)
 endif()
