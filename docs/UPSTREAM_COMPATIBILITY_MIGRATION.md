@@ -15,7 +15,7 @@ During early `0.1.0-alpha.*` development, two core per-track concepts evolved su
 
 2. **Global Swing (`global_swing`) & Per-Track Swing Scale (`tXX_groove`)**
    - **Pre-release alpha (`v1`–`v3`)**: Each track had an independent bipolar `0..100` groove (`50 = straight`, `>50 = 8th swing`, `<50 = 16th shuffle`) with no single global master swing.
-   - **v1.0 Freeze Baseline (`v5`)**: One master bipolar `global_swing` (`-100..+100`) combined with per-track `tXX_groove` (`0..100%` scaling depth), plus an internal `invertSwingSign` project flag so migrated legacy projects that mixed 8th-swing and 16th-shuffle on different tracks still sound bit-identical.
+   - **v1.0 Freeze Baseline (`v5`)**: One master bipolar `global_swing` (`-100..+100`) combined with per-track `tXX_groove` (`0..100%` scaling depth), plus a per-track `legacyGroove` value for migrated v1–v3 projects. It preserves the original pattern-local timing and rate scaling, including tracks mixing 8th swing and 16th shuffle. Changing that track’s swing, or the global swing/grid, intentionally switches the affected tracks to the new swing model.
    - **Why not keep legacy `tXX_groove` bipolar semantics?** In live performance, adjusting swing across a drum kit requires one unified macro dial while allowing individual tracks (e.g., kick = 0%, hi-hat = 100%) to follow proportionally. Keeping `tXX_groove` as `50 = straight` on new projects would conflict with the `0..100%` scale shown on the faceplate.
 
 3. **Zero External v1.0 Contract Broken**
@@ -56,10 +56,10 @@ All legacy compatibility logic is isolated in `Source/UpstreamCompatibility.h` s
 
 | Saved Schema Version | Automatic Migration Behavior on Load |
 | --- | --- |
-| **`v1` / `v2`** | Legacy 0-based `slot` shifted `+1` (`0..11 -> 1..12`); legacy `modMode` mapped to `ModShape`; default Open HH gate (`144` ticks) & Closed HH choke (`1 << 2`) applied; fill slots `10..12` default `velocityScale = 0.72`; legacy `GEN` vs `GEN+THRU` routing mapped cleanly; mixed-sign per-track grooves migrated to `globalSwing + groove% + invertSwingSign` across all 16 tracks (including hidden tracks). |
-| **`v3`** | Shifts legacy 0-based `slot` (`0..11 -> 1..12`), applies `v3` groove migration (including opposite-sign hidden tracks via `invertSwingSign`), and sets `legacyThruBypassesMuteSolo` for `GEN+THRU` sessions so muted tracks keep passing live notes exactly as before. |
+| **`v1` / `v2`** | Legacy 0-based `slot` shifted `+1` (`0..11 -> 1..12`); legacy `modMode` mapped to `ModShape`; default Open HH gate (`144` ticks) & Closed HH choke (`1 << 2`) applied; fill slots `10..12` default `velocityScale = 0.72`; legacy `GEN` vs `GEN+THRU` routing mapped cleanly; mixed-sign per-track grooves migrated to `globalSwing + groove% + exact per-track legacyGroove timing` across all 16 tracks (including hidden tracks). |
+| **`v3`** | Shifts legacy 0-based `slot` (`0..11 -> 1..12`), applies `v3` groove migration (including opposite-sign hidden tracks via per-track `legacyGroove`), and sets `legacyThruBypassesMuteSolo` for `GEN+THRU` sessions so muted tracks keep passing live notes exactly as before. |
 | **`v4`** | Sparse tracks omitting `slot` fall back to `legacyDefaultTrackSlot` (`1`, not `4`). Legacy `GEN` / `GEN+THRU` routing translates to per-track `topMode` / `midMode` / `bottomMode` + `unmappedMode`, and `<MappingPreset>` inherits the migrated routing baseline so opening a v4 project never shows a false dirty `*` indicator. |
-| **`v5` (Current)** | Full 3-zone routing, `globalSwing`, `invertSwingSign`, `activeZones`, `macroMode` / `macroValue`, `padControlEnabled` / `noteLearnEnabled`, strict structural validation (rejects `version <= 0`, empty root with 0 tracks, duplicate track/pattern indices, missing `steps`, and `NaN`/`Inf` numeric attributes without clobbering live state). |
+| **`v5` (Current)** | Full 3-zone routing, `globalSwing`, optional per-track `legacyGroove`, `activeZones`, `macroMode` / `macroValue`, `padControlEnabled` / `noteLearnEnabled`, strict structural validation (rejects `version <= 0`, empty root with 0 tracks, duplicate track/pattern indices, missing `steps`, and `NaN`/`Inf` numeric attributes without clobbering live state). |
 | **`v6+` (Future)** | Unknown root attributes and unknown child XML elements are captured into `Snapshot::preservedFutureXml` and emitted verbatim on re-save, preventing data loss when downgrading. |
 
 ---

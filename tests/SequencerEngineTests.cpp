@@ -513,6 +513,33 @@ int main() {
         assert (gm.globalSwing == 50 && gm.trackSwingPercent[0] == 100 && gm.trackSwingPercent[1] == 0);
     }
 
+    // Legacy timing follows each pattern's local phase and rate, including mixed grids and block edges.
+    for (int legacy : { 0, 25, 50, 75, 100 }) {
+        for (double rate : { 1.0 / 3.0, 0.5, 1.0, 2.0, 3.0 }) {
+            auto st = makeDefaultState();
+            st.trackCount = 1;
+            auto& tr = st.tracks[0];
+            tr.slot = 1;
+            tr.rate = rate;
+            tr.legacyGroove = legacy;
+            tr.patterns[0] = makePattern ("Legacy timing", 16, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+            const auto evs = render (st, 0, ticksPerBar / rate);
+            assert (countOns (evs, 0) == 16);
+            for (int step = 0; step < 16; ++step) {
+                const double phase = step * 72.0;
+                const double oldOffset = legacy < 50
+                    ? (step % 2 == 1 ? 36.0 * (50 - legacy) / 50.0 : 0.0)
+                    : (step % 4 == 2 ? 72.0 * (legacy - 50) / 50.0 : 0.0);
+                const double expected = (phase + oldOffset) / rate;
+                assert (std::any_of (evs.begin(), evs.end(), [=] (const auto& e) {
+                    return e.noteOn && std::abs (e.absoluteTick - expected) < 1e-8;
+                }));
+                const auto sliced = render (st, expected - 1e-6, expected + 0.01);
+                assert (countOns (sliced, 0) >= 1);
+            }
+        }
+    }
+
     // Regression: isNearMultiple handles negative pre-roll ticks accurately, and direct Macro neutral values match track state.
     {
         assert (isNearMultiple (-1152.0, 1152.0));

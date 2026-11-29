@@ -167,6 +167,7 @@ struct ScopedTestPrefsEnv final {
     }
 };
 
+static void runRtAllocationRegressionTest();
 static void runAuditV2RegressionTests();
 static void runAuditV3RegressionTests();
 
@@ -188,6 +189,11 @@ int main (int argc, char** argv) {
     try {
     juce::ScopedJuceInitialiser_GUI juce;
     ScopedTestPrefsEnv isolatedPrefs;
+    if (argc >= 2 && juce::String (argv[1]) == "--rt-allocation-only") {
+        runRtAllocationRegressionTest();
+        std::cout << "Real-time allocation checks passed\n";
+        return 0;
+    }
     auto processorPtr = std::make_unique<SliderRhythmMidiProcessor>();
     auto& processor = *processorPtr;
     require (processor.getProgramName (0).isNotEmpty(), "Default program name must be non-empty for VST3 validation");
@@ -1827,6 +1833,11 @@ static void runAuditV2RegressionTests() {
         t1->setAttribute ("index", 1);
         t1->setAttribute ("slot", 0);
         t1->setAttribute ("groove", 25); // -50 16th shuffle
+        auto* hidden = v3.createNewChildElement ("Track");
+        hidden->setAttribute ("index", 6);
+        hidden->setAttribute ("slot", 0);
+        hidden->setAttribute ("groove", 25);
+        hidden->setAttribute ("rate", 2.0);
 
         juce::MemoryBlock bin;
         SliderRhythmMidiProcessor::copyXmlToBinary (v3, bin);
@@ -1842,6 +1853,25 @@ static void runAuditV2RegressionTests() {
                  && s2->sequence.tracks[0].groove == 100,
                  "M6: Legacy v3 swing did not migrate cleanly to swingGrid + globalSwing across re-save");
         require (s2->sequence.legacyThruBypassesMuteSolo, "M6: Legacy GEN+THRU mute/solo bypass flag was not preserved");
+        require (std::abs (sliderseq::grooveOffset (s2->sequence, s2->sequence.tracks[0], 144.0) - 36.0) < 1e-9
+                 && std::abs (sliderseq::grooveOffset (s2->sequence, s2->sequence.tracks[1], 72.0) - 18.0) < 1e-9,
+                 "Legacy mixed 8th/16th groove timing must survive project save/reload");
+        require (std::abs (sliderseq::grooveOffset (s2->sequence, s2->sequence.tracks[6], 72.0) - 9.0) < 1e-9,
+                 "Hidden legacy track groove and rate must survive project save/reload");
+        p2->editUndoable ("Edit Swing", SliderRhythmMidiProcessor::UndoScope::singleTrack, 1, 0,
+                          [] (auto& state) { state.sequence.tracks[1].groove = 50; });
+        require (p2->snapshot()->sequence.tracks[1].legacyGroove == -1 && p2->undo()
+                 && p2->snapshot()->sequence.tracks[1].legacyGroove == 25,
+                 "Undo must restore the original legacy timing metadata");
+        require (p2->redo() && p2->snapshot()->sequence.tracks[1].legacyGroove == -1 && p2->undo(),
+                 "Redo must restore the edited swing timing rather than stale legacy metadata");
+        p2->setHostParamValue (1, "groove", 50.0f);
+        require (p2->snapshot()->sequence.tracks[1].legacyGroove == -1
+                 && p2->snapshot()->sequence.tracks[0].legacyGroove == 75,
+                 "Editing track swing must clear only that track's legacy timing");
+        p2->setGlobalSwingValue (25);
+        for (const auto& track : p2->snapshot()->sequence.tracks)
+            require (track.legacyGroove == -1, "Editing global swing must clear all legacy timing");
 
         // Muted Track 0 still passes live Kick input through because legacyThruBypassesMuteSolo == true.
         p2->prepareToPlay (48000.0, 256);
@@ -2687,49 +2717,15 @@ static void runAuditV2RegressionTests() {
             }
         }
 
-        // M2 + Astra P1-9: 64 consecutive fresh unreserved empty caller MidiBuffers (past block 33!) AND
-        // 128 reused host MidiBuffer blocks produce ZERO heap allocations during processBlock!
+        // M2: Measure in a fresh process, excluding deferred GUI/background allocations from earlier UI tests.
         {
-            auto proc = std::make_unique<SliderRhythmMidiProcessor>();
-            TestPlayHead head;
-            head.bpm = 120.0;
-            head.playing = true;
-            head.ppq = 0.0;
-            proc->setPlayHead (&head);
-            proc->prepareToPlay (48000.0, 64);
-            juce::AudioBuffer<float> audio (0, 64);
-
-            std::array<juce::MidiBuffer, 64> freshEmptyBuffers;
-            for (auto& b : freshEmptyBuffers)
-                require (b.data.getRawDataPointer() == nullptr, "M2 test setup expected empty MidiBuffer");
-
-            gAllocationCount = 0;
-#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
-            malloc_statistics_t beforeStats {}, afterStats {};
-            malloc_zone_statistics (nullptr, &beforeStats);
-#endif
-            gCountAllocations = true;
-            for (int i = 0; i < 64; ++i) {
-                head.ppq = static_cast<double> (i) * 1.0; // Every beat fires Kick!
-                proc->processBlock (audio, freshEmptyBuffers[static_cast<size_t> (i)]);
-            }
-            // Also verify 128 consecutive blocks reusing a single host MidiBuffer!
-            auto& reusedHostBuf = freshEmptyBuffers[0];
-            for (int i = 0; i < 128; ++i) {
-                head.ppq = static_cast<double> (64 + i) * 1.0;
-                proc->processBlock (audio, reusedHostBuf);
-            }
-            gCountAllocations = false;
-#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
-            malloc_zone_statistics (nullptr, &afterStats);
-            require (afterStats.blocks_in_use == beforeStats.blocks_in_use
-                     && afterStats.size_in_use == beforeStats.size_in_use,
-                     "M2: processBlock performed malloc/realloc across 64 fresh empty + 128 reused MidiBuffers");
-#endif
-            require (gAllocationCount == 0, "M2: processBlock called operator new across 64 fresh empty + 128 reused MidiBuffers");
-            for (int i = 0; i < 64; ++i)
-                require (freshEmptyBuffers[static_cast<size_t> (i)].getNumEvents() > 0,
-                         "M2: Expected generated note output in every swapped buffer");
+            juce::ChildProcess child;
+            const auto exe = juce::File::getSpecialLocation (juce::File::currentExecutableFile).getFullPathName();
+            require (child.start (juce::StringArray { exe, "--rt-allocation-only" }), "M2: Failed to start isolated allocation test");
+            require (child.waitForProcessToFinish (30000), "M2: Isolated allocation test timed out");
+            const auto output = child.readAllProcessOutput();
+            if (child.getExitCode() != 0) std::cerr << output;
+            require (child.getExitCode() == 0, "M2: Isolated real-time allocation check failed");
         }
 
         // M3: Momentary (HLD) CC Mute released during ALL THRU or Host Bypass cleanly unmutes on return to ACTIVE.
@@ -3965,6 +3961,55 @@ static void runAuditV2RegressionTests() {
             }
         }
     }
+}
+
+
+// Run before editor/UI activity so process-global malloc statistics cannot include deferred UI work.
+static void runRtAllocationRegressionTest() {
+    auto proc = std::make_unique<SliderRhythmMidiProcessor>();
+    TestPlayHead head;
+    head.bpm = 120.0;
+    head.playing = true;
+    head.ppq = 0.0;
+    proc->setPlayHead (&head);
+    proc->prepareToPlay (48000.0, 64);
+    juce::AudioBuffer<float> audio (0, 64);
+
+    std::array<juce::MidiBuffer, 64> freshEmptyBuffers;
+    for (auto& b : freshEmptyBuffers)
+        require (b.data.getRawDataPointer() == nullptr, "M2 test setup expected empty MidiBuffer");
+
+    gAllocationCount = 0;
+#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
+    malloc_statistics_t beforeStats {}, afterStats {};
+    malloc_zone_statistics (nullptr, &beforeStats);
+#endif
+    gCountAllocations = true;
+    for (int i = 0; i < 64; ++i) {
+        head.ppq = static_cast<double> (i) * 1.0; // Every beat fires Kick!
+        proc->processBlock (audio, freshEmptyBuffers[static_cast<size_t> (i)]);
+    }
+    // Also verify 128 consecutive blocks reusing a single host MidiBuffer!
+    auto& reusedHostBuf = freshEmptyBuffers[0];
+    for (int i = 0; i < 128; ++i) {
+        head.ppq = static_cast<double> (64 + i) * 1.0;
+        proc->processBlock (audio, reusedHostBuf);
+    }
+    gCountAllocations = false;
+#if defined(__APPLE__) && ! defined(__SANITIZE_ADDRESS__) && ! defined(__SANITIZE_THREAD__) && ! SLIDER_HAS_SAN
+    malloc_zone_statistics (nullptr, &afterStats);
+    if (afterStats.blocks_in_use != beforeStats.blocks_in_use || afterStats.size_in_use != beforeStats.size_in_use)
+        std::cerr << "M2 malloc stats: blocks " << beforeStats.blocks_in_use << " -> " << afterStats.blocks_in_use
+                  << ", bytes " << beforeStats.size_in_use << " -> " << afterStats.size_in_use
+                  << ", callback operator new " << gAllocationCount << std::endl;
+    require (afterStats.blocks_in_use == beforeStats.blocks_in_use
+             && afterStats.size_in_use == beforeStats.size_in_use,
+             "M2: processBlock performed malloc/realloc across 64 fresh empty + 128 reused MidiBuffers");
+#endif
+    require (gAllocationCount == 0, "M2: processBlock called operator new across 64 fresh empty + 128 reused MidiBuffers");
+    for (int i = 0; i < 64; ++i)
+        require (freshEmptyBuffers[static_cast<size_t> (i)].getNumEvents() > 0,
+                 "M2: Expected generated note output in every swapped buffer");
 }
 
 #include "AuditV3Tests.h"
