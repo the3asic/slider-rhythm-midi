@@ -8,6 +8,20 @@ A performance-first MIDI drum sequencer for Logic Pro, Ableton Live, Bitwig, and
 
 This plug-in generates and routes MIDI; it has no built-in sounds or audio effects. Place it before a drum instrument and use your instrument's sounds.
 
+## Download 3asic edition
+
+**v0.2.0-alpha.1 · 3asic edition** integrates [PR #1](https://github.com/zengyug-web/slider-rhythm-midi/pull/1), [PR #2](https://github.com/zengyug-web/slider-rhythm-midi/pull/2), and [PR #3](https://github.com/zengyug-web/slider-rhythm-midi/pull/3) by [the3asic](https://github.com/the3asic). The edition name credits their engineering, performance workflow, and studio interface contributions. The plug-in name and identity remain Slider Rhythm MIDI so existing projects can find it.
+
+Download the prebuilt **macOS Apple Silicon AU + VST3** or **Windows x64 VST3** ZIP from the [3asic release page](https://github.com/zengyug-web/slider-rhythm-midi/releases/tag/v0.2.0-alpha.1). Extract it and close your DAW before copying the entire plug-in bundle:
+
+- macOS AU: `~/Library/Audio/Plug-Ins/Components/`
+- macOS VST3: `~/Library/Audio/Plug-Ins/VST3/`
+- Windows VST3: `C:\Program Files\Common Files\VST3\`
+
+Restart the host and rescan if needed. Both packages include English/Chinese instructions and source-commit information. The macOS build is ad-hoc signed, not notarized; the Windows build is unsigned. Windows DAW routing/recording still needs real-host testing.
+
+**Upgrading:** back up existing DAW projects first. Saved project state is migrated, but this edition introduces the 3-zone fader and master swing automation contract; pre-release automation lanes are not guaranteed to retain their old meaning. Keep the older release available for existing productions. New projects use `BYPASS` instead of the old `LIVE GENERATE` / `PLAY RECORDED MIDI` toggle.
+
 ## Key Features
 
 - **Flat Multi-Track UI (Dark & Light Themes, Zero Keyboard Capture)**
@@ -69,8 +83,7 @@ Install on Windows (64-bit):
 
 ## Verification Status
 
-- Automated coverage (macOS arm64 Clang & CI): `-Wall -Wextra` clean builds, full sequencer math suite, real-time zero-allocation / concurrency / MIDI lifecycle / persistence / UI layout & Undo suite, ASan/UBSan + TSan sanitizer runs, Steinberg VST3 `validator`, `auval`, and `codesign --verify --deep --strict`.
-- Real-host verification on macOS Apple Silicon (Standalone, Logic Pro AU MIDI FX, Ableton Live VST3, Bitwig Studio VST3) has passed; Windows real-host and live XLN kit checks remain tracked in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
+The release process rebuilds the integrated source, runs the sequencer and processor/UI/preset tests, and checks macOS bundle signatures. See the [release notes](docs/releases/v0.2.0-alpha.1.md) for results on the final release commit. The contributor's additional sanitizer and real-host checks are recorded separately in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md); those are not a substitute for testing this release in your DAW. Windows real-host routing/recording and live XLN kit checks remain outstanding.
 
 ## License & Third-Party Notices
 

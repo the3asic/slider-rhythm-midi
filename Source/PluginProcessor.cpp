@@ -900,8 +900,8 @@ void SliderRhythmMidiProcessor::editUndoable (const std::string& description, Un
     edit ([&] (Snapshot& s) {
         beforeSnap = s;
         change (s);
-        afterSnap = s;
     });
+    afterSnap = *snapshot(); // Capture normalization performed by edit(), including legacy timing adoption.
     recordUndoTransition (description, scope, trackIdx, slotIdx, beforeSnap, afterSnap);
 }
 
@@ -1460,8 +1460,8 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
         case OpKind::setPlaybackMode: render.playbackMode = clampPlaybackMode (op.arg0); break;
         case OpKind::setUnmappedMode: render.unmappedMode = sliderseq::clampUnmappedRouteMode (op.arg0); break;
         case OpKind::setInputChannelMatch: render.inputChannelMatch = sliderseq::clampInputChannelMatch (op.arg0); break;
-        case OpKind::setGlobalSwing: render.globalSwing = std::clamp (op.arg0, -100, 100); break;
-        case OpKind::setSwingGrid: render.swingGrid = sliderseq::clampSwingGrid (op.arg0); break;
+        case OpKind::setGlobalSwing: sliderseq::clearLegacyGrooves (render); render.globalSwing = std::clamp (op.arg0, -100, 100); break;
+        case OpKind::setSwingGrid: sliderseq::clearLegacyGrooves (render); render.swingGrid = sliderseq::clampSwingGrid (op.arg0); break;
         case OpKind::setSlot:
             sliderseq::applyTrackSlotValue (track, op.arg0);
             break;
@@ -1505,7 +1505,7 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
             track.rate = std::isfinite (op.darg) ? kRates[static_cast<size_t> (rateToIndex (op.darg))] : 1.0;
             break;
         case OpKind::setVelocity: track.velocity = std::clamp (op.arg0, 1, 127); break;
-        case OpKind::setGroove: track.groove = std::clamp (op.arg0, 0, 100); break;
+        case OpKind::setGroove: track.legacyGroove = -1; track.groove = std::clamp (op.arg0, 0, 100); break;
         case OpKind::setModShape: track.modShape = sliderseq::clampModShape (op.arg0); break;
         case OpKind::setModAmount: track.modAmount = std::clamp (op.arg0, 0, 100); break;
         case OpKind::setLoopStepsOverride: track.loopStepsOverride = std::clamp (op.arg0, 0, 64); break;
@@ -1575,9 +1575,11 @@ void SliderRhythmMidiProcessor::applyOpToSnapshot (const StateOp& op, Snapshot& 
             target.sequence.inputChannelMatch = sliderseq::clampInputChannelMatch (op.arg0);
             break;
         case OpKind::setGlobalSwing:
+            sliderseq::clearLegacyGrooves (target.sequence);
             target.sequence.globalSwing = std::clamp (op.arg0, -100, 100);
             break;
         case OpKind::setSwingGrid:
+            sliderseq::clearLegacyGrooves (target.sequence);
             target.sequence.swingGrid = sliderseq::clampSwingGrid (op.arg0);
             break;
         case OpKind::setSlot:
@@ -1623,7 +1625,7 @@ void SliderRhythmMidiProcessor::applyOpToSnapshot (const StateOp& op, Snapshot& 
             track.rate = std::isfinite (op.darg) ? kRates[static_cast<size_t> (rateToIndex (op.darg))] : 1.0;
             break;
         case OpKind::setVelocity: track.velocity = std::clamp (op.arg0, 1, 127); break;
-        case OpKind::setGroove: track.groove = std::clamp (op.arg0, 0, 100); break;
+        case OpKind::setGroove: track.legacyGroove = -1; track.groove = std::clamp (op.arg0, 0, 100); break;
         case OpKind::setModShape: track.modShape = sliderseq::clampModShape (op.arg0); break;
         case OpKind::setModAmount: track.modAmount = std::clamp (op.arg0, 0, 100); break;
         case OpKind::setLoopStepsOverride: track.loopStepsOverride = std::clamp (op.arg0, 0, 64); break;
@@ -1774,6 +1776,7 @@ void SliderRhythmMidiProcessor::drainAudioToUiLocked() {
                 float verifiedRaw = 0.0f;
                 if (rec.globalSwingDirty && rec.globalSwingOpSeq > lastDrainedAudioOpSeq
                     && isAudioHostParamStillCurrentLocked (-1, -1, rec.globalSwingObservedHostVal, rec.globalSwingHostEpoch, &verifiedRaw)) {
+                    sliderseq::clearLegacyGrooves (messageState.sequence);
                     messageState.sequence.globalSwing = std::clamp (rec.globalSwing, -100, 100);
                     lastSnapshotGlobalSwing = verifiedRaw;
                     pendingAudioCcApvtsDelta.syncGlobalSwing = true;
@@ -1818,6 +1821,7 @@ void SliderRhythmMidiProcessor::drainAudioToUiLocked() {
                         }
                         if ((dm & AudioRecoveryOverlay::bitGroove) != 0u && ov.hostOpSeqs[5] > lastDrainedAudioOpSeq
                             && isAudioHostParamStillCurrentLocked (i, 5, ov.hostObservedVals[5], ov.hostEpochs[5], &verifiedRaw)) {
+                            mt.legacyGroove = -1;
                             mt.groove = std::clamp (ov.groove, 0, 100);
                             markPendingTrackParam (i, 5, static_cast<float> (mt.groove), verifiedRaw, ov.hostEpochs[5], ov.hostOpSeqs[5]);
                         }
@@ -2153,6 +2157,7 @@ bool SliderRhythmMidiProcessor::syncApvtsToSnapshotLocked() {
     if (! inFlightApvtsPending.syncGlobalSwing && globalSwingParam != nullptr) {
         const float vGlobal = globalSwingParam->load (std::memory_order_relaxed);
         if (paramChanged (vGlobal, lastSnapshotGlobalSwing)) {
+            sliderseq::clearLegacyGrooves (messageState.sequence);
             messageState.sequence.globalSwing = std::clamp (static_cast<int> (std::lround (vGlobal)), -100, 100);
             lastSnapshotGlobalSwing = vGlobal;
             hasPluginWritebackGlobalRaw = false;
@@ -2198,7 +2203,7 @@ bool SliderRhythmMidiProcessor::syncApvtsToSnapshotLocked() {
         }
         if (! inFlight[5]) {
             const float vGroove = ptrs.groove->load (std::memory_order_relaxed);
-            if (paramChanged (vGroove, prev[5])) { t.groove = std::clamp (static_cast<int> (std::lround (vGroove)), 0, 100); prev[5] = vGroove; wbFlags[5] = false; pendingRow[5] = false; anyChanged = true; }
+            if (paramChanged (vGroove, prev[5])) { t.legacyGroove = -1; t.groove = std::clamp (static_cast<int> (std::lround (vGroove)), 0, 100); prev[5] = vGroove; wbFlags[5] = false; pendingRow[5] = false; anyChanged = true; }
         }
         if (! inFlight[6]) {
             const float vMod = ptrs.modAmount->load (std::memory_order_relaxed);
@@ -2265,6 +2270,7 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
         } else {
             const int targetGlobal = std::clamp (static_cast<int> (std::lround (vGlobal)), -100, 100);
             if (targetGlobal != audioState.render.globalSwing) {
+                sliderseq::clearLegacyGrooves (audioState.render);
                 audioState.render.globalSwing = targetGlobal;
                 audioOverlay.globalSwingDirty = false;
                 audioGlobalSwingHostEpoch.fetch_add (1u, std::memory_order_release);
@@ -2315,7 +2321,7 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
                 case 2: t.solo = row[2] >= 0.5f; break;
                 case 3: t.velocity = std::clamp (static_cast<int> (std::lround (row[3])), 1, 127); break;
                 case 4: t.rate = kRates[static_cast<size_t> (std::clamp (static_cast<int> (std::lround (row[4])), 0, 4))]; break;
-                case 5: t.groove = std::clamp (static_cast<int> (std::lround (row[5])), 0, 100); break;
+                case 5: t.legacyGroove = -1; t.groove = std::clamp (static_cast<int> (std::lround (row[5])), 0, 100); break;
                 case 6: t.modAmount = std::clamp (static_cast<int> (std::lround (row[6])), 0, 100); break;
                 case 7: t.loopStepsOverride = std::clamp (static_cast<int> (std::lround (row[7])), 0, 64); break;
                 case 8: t.macroValue = std::clamp (static_cast<int> (std::lround (row[8])), 0, 100); break;
@@ -2634,6 +2640,16 @@ void SliderRhythmMidiProcessor::edit (const std::function<void (Snapshot&)>& cha
             const bool prevRecorded = messageState.playRecordedMidi;
             const auto prevMode = messageState.playbackMode;
             change (messageState);
+            const bool swingChanged = messageState.sequence.globalSwing != before.sequence.globalSwing
+                                   || messageState.sequence.swingGrid != before.sequence.swingGrid;
+            for (size_t i = 0; i < messageState.sequence.tracks.size(); ++i) {
+                auto& track = messageState.sequence.tracks[i];
+                const auto& previous = before.sequence.tracks[i];
+                // An explicit metadata restore (e.g. Undo) takes precedence over adopting current swing.
+                if ((swingChanged || track.groove != previous.groove)
+                    && track.legacyGroove == previous.legacyGroove)
+                    track.legacyGroove = -1;
+            }
             if (messageState.playRecordedMidi != prevRecorded && messageState.playbackMode == prevMode)
                 messageState.playbackMode = messageState.playRecordedMidi ? sliderseq::PlaybackMode::thru : sliderseq::PlaybackMode::gen;
             else
@@ -4453,6 +4469,8 @@ void SliderRhythmMidiProcessor::getStateInformation (juce::MemoryBlock& destinat
         element->setAttribute ("channel", track.midiChannel);
         element->setAttribute ("velocity", track.velocity);
         element->setAttribute ("groove", track.groove);
+        if (track.legacyGroove >= 0)
+            element->setAttribute ("legacyGroove", track.legacyGroove);
         element->setAttribute ("modShape", static_cast<int> (track.modShape));
         element->setAttribute ("modAmount", track.modAmount);
         element->setAttribute ("loopStepsOverride", track.loopStepsOverride);
@@ -4659,6 +4677,7 @@ void SliderRhythmMidiProcessor::setStateInformation (const void* data, int size)
             legacyGrooves[static_cast<size_t> (index)] = std::clamp (element->getIntAttribute ("groove", 50), 0, 100);
         } else {
             track.groove = std::clamp (element->getIntAttribute ("groove", 100), 0, 100);
+            track.legacyGroove = std::clamp (element->getIntAttribute ("legacyGroove", -1), -1, 100);
         }
         if (element->hasAttribute ("modShape"))
             track.modShape = sliderseq::clampModShape (element->getIntAttribute ("modShape", 0));
@@ -4748,8 +4767,11 @@ void SliderRhythmMidiProcessor::setStateInformation (const void* data, int size)
         const auto gm = upstreamcompat::migrateLegacyGrooves (legacyGrooves, restored.sequence.trackCount);
         restored.sequence.swingGrid = gm.globalSwing > 0 ? sliderseq::SwingGrid::eighth : sliderseq::SwingGrid::sixteenth;
         restored.sequence.globalSwing = std::abs (gm.globalSwing);
-        for (int i = 0; i < sliderseq::maxTracks; ++i)
-            restored.sequence.tracks[static_cast<size_t> (i)].groove = gm.trackSwingPercent[static_cast<size_t> (i)];
+        for (int i = 0; i < sliderseq::maxTracks; ++i) {
+            auto& track = restored.sequence.tracks[static_cast<size_t> (i)];
+            track.groove = gm.trackSwingPercent[static_cast<size_t> (i)];
+            track.legacyGroove = legacyGrooves[static_cast<size_t> (i)];
+        }
     }
 
     restored.preservedFutureXml = std::move (futureExtras);

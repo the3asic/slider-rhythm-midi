@@ -459,6 +459,7 @@ struct Track {
     int midiNote = 36;
     int midiChannel = 10;
     int velocity = 100;
+    int legacyGroove = -1; // Pre-v4 0..100 timing; -1 uses current global swing.
     int groove = 100;        // Per-track Swing % (0..100, default 100% so Global Swing applies directly; 0% opts out).
     ModShape modShape = ModShape::rampUp;
     int modAmount = 0;       // Per-track Velocity Mod depth (0..100, default OFF).
@@ -529,6 +530,7 @@ struct RenderTrack {
     int midiNote = 36;
     int midiChannel = 10;
     int velocity = 100;
+    int legacyGroove = -1; // Pre-v4 0..100 timing; -1 uses current global swing.
     int groove = 100;
     ModShape modShape = ModShape::rampUp;
     int modAmount = 0;
@@ -608,6 +610,7 @@ inline RenderTrack toRenderTrack (const Track& track) noexcept {
     out.midiNote = std::clamp (track.midiNote, 0, 127);
     out.midiChannel = std::clamp (track.midiChannel, 1, 16);
     out.velocity = std::clamp (track.velocity, 1, 127);
+    out.legacyGroove = std::clamp (track.legacyGroove, -1, 100);
     out.groove = std::clamp (track.groove, 0, 100);
     out.modShape = track.modShape;
     out.modAmount = std::clamp (track.modAmount, 0, 100);
@@ -753,8 +756,27 @@ inline double grooveOffsetValue (int globalSwing, int trackSwingPercent, double 
     return warped - x;
 }
 
-inline double grooveOffset (const State& state, const Track& track, double hostTick) noexcept {
-    return grooveOffsetValue (state.globalSwing, track.groove, hostTick, state.swingGrid);
+inline double legacyGrooveOffset (int groove, double phaseTick) noexcept {
+    if (groove == 50) return 0.0;
+    const auto rounded = static_cast<int64_t> (std::llround (phaseTick));
+    if (groove < 50)
+        return rounded % 144 == 72 ? 36.0 * (50 - groove) / 50.0 : 0.0;
+    return rounded % 288 == 144 ? 72.0 * (groove - 50) / 50.0 : 0.0;
+}
+
+inline double legacyGrooveBound (int groove, double rate) noexcept {
+    return (groove < 50 ? 36.0 : 72.0) * std::abs (groove - 50) / (50.0 * rate);
+}
+
+template<typename Sequence>
+inline void clearLegacyGrooves (Sequence& sequence) noexcept {
+    for (auto& track : sequence.tracks) track.legacyGroove = -1;
+}
+
+inline double grooveOffset (const State& state, const Track& track, double phaseTick) noexcept {
+    if (track.legacyGroove >= 0)
+        return legacyGrooveOffset (track.legacyGroove, phaseTick) / track.rate;
+    return grooveOffsetValue (state.globalSwing, track.groove, phaseTick, state.swingGrid);
 }
 
 inline double accentValue (ModShape modShape, int modAmount, int midiNote, double phaseTick, double period) noexcept {
@@ -1317,7 +1339,7 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
             const int maxZone = std::clamp (tr.activeZones, 1, slotsPerTrack);
             const auto& pat = tr.patterns[static_cast<size_t> (std::clamp (effSlot - 1, 0, maxZone - 1))];
             const auto eff = computeEffectiveTrackForPattern (tr, pat);
-            const double swingBound = (state.globalSwing != 0)
+            const double swingBound = tr.legacyGroove >= 0 ? legacyGrooveBound (tr.legacyGroove, eff.rate) : (state.globalSwing != 0)
                 ? (maxSwingTicks * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
                 : 0.0;
             const double humanBound = eff.humanLoose > 0.0 ? (14.0 * eff.humanLoose) : 0.0;
@@ -1350,7 +1372,7 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
             && ((chokeParticipantMask & static_cast<uint16_t> (1u << static_cast<unsigned> (index))) != 0u);
         const double filterStart = inChoke ? (startTick - maxChokeShift) : startTick;
         const double filterEnd = inChoke ? (endTick + maxChokeShift) : endTick;
-        const double trackShift = ((state.globalSwing != 0)
+        const double trackShift = (track.legacyGroove >= 0 ? legacyGrooveBound (track.legacyGroove, eff.rate) : (state.globalSwing != 0)
                                     ? (maxSwingTicks * (std::abs (state.globalSwing) / 100.0) * (eff.groove / 100.0))
                                     : 0.0)
                                 + (eff.humanLoose > 0.0 ? (maxHumanShiftTicks * eff.humanLoose) : 0.0)
@@ -1391,7 +1413,10 @@ inline void collectCandidateOnsets (const RenderState& state, double startTick, 
                 const double subStepTicks = nominalStepSpacing / static_cast<double> (subCount);
                 for (int r = 0; r < subCount; ++r) {
                     const double nominal = baseNominal + r * subStepTicks;
-                    double on = nominal + grooveOffsetValue (state.globalSwing, eff.groove, nominal, state.swingGrid)
+                    const double swingOffset = track.legacyGroove >= 0
+                        ? legacyGrooveOffset (track.legacyGroove, phase) / eff.rate
+                        : grooveOffsetValue (state.globalSwing, eff.groove, nominal, state.swingGrid);
+                    double on = nominal + swingOffset
                               + (r == 0 ? humanShift : humanShift * 0.5);
                     // Preserve loop ownership: hits nominally inside [loopStart, loopEnd) stay inside that loop,
                     // while hits nominally outside never intrude across the loop seam.

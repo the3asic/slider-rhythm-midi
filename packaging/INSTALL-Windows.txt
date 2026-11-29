@@ -1,4 +1,4 @@
-Slider Rhythm MIDI - Windows x64 VST3
+Slider Rhythm MIDI v0.2.0-alpha.1 - 3asic edition - Windows x64 VST3
 Slider Rhythm Lab
 AGPL-3.0-only
 
