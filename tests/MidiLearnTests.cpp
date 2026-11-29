@@ -102,8 +102,10 @@ static void checkDisplayContrast (const slidertheme::ThemePalette& p) {
     for (auto ink : { p.lcdAccent, p.lcdCyan, p.lcdNeutral, p.lcdWordmark }) {
         require (contrastRatio (ink, p.lcdWell) >= 4.5, "LCD ink too close to the unlit wells");
         juce::Image display (juce::Image::RGB, 32, 20, true);
-        juce::Graphics graphics (display);
-        dotmatrix::paintDisplayPanel (graphics, display.getBounds(), dotmatrix::kFont6x12, "08", ink, style);
+        {
+            juce::Graphics graphics (display);
+            dotmatrix::paintDisplayPanel (graphics, display.getBounds(), dotmatrix::kFont6x12, "08", ink, style);
+        }
         int legiblePixels = 0;
         for (int y = 2; y < display.getHeight() - 2; ++y)
             for (int x = 2; x < display.getWidth() - 2; ++x)
@@ -2005,8 +2007,10 @@ static void runAuditV2RegressionTests() {
             const bool over = (state == 1);
             const bool down = (state == 2);
             juce::Image img (juce::Image::ARGB, std::max (1, themeBtn->getWidth()), std::max (1, themeBtn->getHeight()), true);
-            juce::Graphics g (img);
-            themeBtn->paintButton (g, over, down);
+            {
+                juce::Graphics g (img);
+                themeBtn->paintButton (g, over, down);
+            }
             int orangePixels = 0;
             for (int y = 0; y < img.getHeight(); ++y)
                 for (int x = 0; x < img.getWidth(); ++x) {
@@ -3912,12 +3916,12 @@ static void runAuditV2RegressionTests() {
                     juce::MouseEvent sEv (src, sPt, juce::ModifierKeys {}, 0, 0, 0, 0, 0, wSlot, wSlot,
                                           juce::Time::getCurrentTime(), sPt, juce::Time::getCurrentTime(), 1, false);
                     wSlot->setValue (4.0, juce::dontSendNotification);
-                    // 10 tiny 0.01 trackpad events (total 0.10 < 0.16 threshold) must NOT jump 10 slots!
+                    // 10 tiny 0.01 trackpad events (total 0.10 < 0.115 threshold) must NOT jump 10 slots!
                     juce::MouseWheelDetails tinySmooth { 0.0f, 0.01f, false, true, false };
                     for (int i = 0; i < 10; ++i) wSlot->mouseWheelMove (sEv, tinySmooth);
                     require (std::lround (wSlot->getValue()) == 4,
                              "Trackpad smooth sub-threshold events must not jump discrete slot fader");
-                    // Crossing threshold (another 8 * 0.01 -> total 0.18 >= 0.16) advances by exactly +1 slot!
+                    // Crossing threshold (another 8 * 0.01 -> total 0.18 >= 0.115) advances by exactly +1 slot!
                     for (int i = 0; i < 8; ++i) wSlot->mouseWheelMove (sEv, tinySmooth);
                     require (std::lround (wSlot->getValue()) == 5,
                              "Trackpad smooth scroll crossing detent threshold must step +1 slot cleanly");

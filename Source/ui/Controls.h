@@ -809,9 +809,9 @@ public:
                 wheelAccum = 0.0;
             } else {
                 // Trackpad smooth scroll: accumulate sub-pixel deltas until crossing a deliberate detent threshold.
-                const double threshold = event.mods.isShiftDown() ? 0.34 : 0.16;
+                const double threshold = event.mods.isShiftDown() ? 0.26 : 0.115;
                 wheelAccum += raw;
-                const int wholeSteps = std::clamp (static_cast<int> (std::trunc (wheelAccum / threshold)), -2, 2);
+                const int wholeSteps = std::clamp (static_cast<int> (std::trunc (wheelAccum / threshold)), -3, 3);
                 if (wholeSteps != 0) {
                     wheelAccum -= static_cast<double> (wholeSteps) * threshold;
                     deltaUnits = static_cast<double> (wholeSteps) * interval;
@@ -830,8 +830,8 @@ public:
                 const double speed = std::abs (raw) / dtSec;
                 const double accel = event.mods.isShiftDown()
                     ? 0.20
-                    : (1.0 + std::min (4.2, std::pow (std::max (0.0, speed - 0.35), 1.25) * 0.65));
-                wheelAccum += raw * 0.45 * rangeSpan * accel;
+                    : (1.0 + std::min (5.2, std::pow (std::max (0.0, speed - 0.26), 1.25) * 0.85));
+                wheelAccum += raw * 0.62 * rangeSpan * accel;
                 const double steps = std::trunc (wheelAccum / interval);
                 if (std::abs (steps) >= 1.0) {
                     deltaUnits = steps * interval;

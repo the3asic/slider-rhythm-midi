@@ -36,5 +36,13 @@ jobs:
           mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
           ditto "build/upstream/SliderRhythmMidi_artefacts/Release/AU/Slider Rhythm MIDI.component" \
                 "$HOME/Library/Audio/Plug-Ins/Components/Slider Rhythm MIDI.component"
-          auval -a > /dev/null
+          for attempt in 1 2 3 4 5; do
+            if pgrep -x AudioComponentRegistrar >/dev/null; then
+              killall -9 AudioComponentRegistrar
+            fi
+            if auval -a | grep -q "aumi SlrM Slrh"; then
+              break
+            fi
+            sleep 2
+          done
           auval -v aumi SlrM Slrh
