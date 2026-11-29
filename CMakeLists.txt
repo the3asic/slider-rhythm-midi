@@ -61,16 +61,25 @@ juce_add_plugin(SliderRhythmMidi
     VST3_CATEGORIES Instrument
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
+juce_add_binary_data(SliderRhythmFonts
+    HEADER_NAME SliderRhythmFonts.h
+    NAMESPACE SliderRhythmFonts
+    SOURCES
+        Assets/Fonts/Geist-Medium.ttf)
+set_target_properties(SliderRhythmFonts PROPERTIES POSITION_INDEPENDENT_CODE TRUE)
+
 target_sources(SliderRhythmMidi PRIVATE Source/PluginProcessor.cpp Source/PluginEditor.cpp)
 target_include_directories(SliderRhythmMidi PRIVATE Source)
 target_compile_definitions(SliderRhythmMidi PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_compile_options(SliderRhythmMidi PRIVATE
     $<$<CXX_COMPILER_ID:MSVC>:/W4>
     $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>)
-target_link_libraries(SliderRhythmMidi PRIVATE juce::juce_audio_utils juce::juce_gui_extra)
+target_link_libraries(SliderRhythmMidi PUBLIC SliderRhythmFonts PRIVATE juce::juce_audio_utils juce::juce_gui_extra)
 
-# Distribute third-party notices inside every plugin bundle and seal macOS ad-hoc signatures afterward.
-set(_slider_licenses
+# Distribute embedded font & third-party license texts inside every plugin bundle and seal macOS ad-hoc signatures afterward.
+set(_slider_font_licenses
+    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Geist-OFL.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Assets/Fonts/Spleen-BSD2.txt"
     "${CMAKE_CURRENT_SOURCE_DIR}/THIRD-PARTY-NOTICES.txt")
 foreach(_fmt_target IN ITEMS SliderRhythmMidi_VST3 SliderRhythmMidi_AU SliderRhythmMidi_Standalone)
     if(TARGET ${_fmt_target})
@@ -79,15 +88,15 @@ foreach(_fmt_target IN ITEMS SliderRhythmMidi_VST3 SliderRhythmMidi_AU SliderRhy
             if(_fmt_target STREQUAL "SliderRhythmMidi_Standalone" AND NOT APPLE)
                 add_custom_command(TARGET ${_fmt_target} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${_fmt_target}>/licenses"
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_slider_licenses}
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_slider_font_licenses}
                         "$<TARGET_FILE_DIR:${_fmt_target}>/licenses"
-                    COMMENT "Copying third-party notices alongside ${_fmt_target}")
+                    COMMENT "Copying embedded font licenses alongside ${_fmt_target}")
             else()
                 add_custom_command(TARGET ${_fmt_target} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E make_directory "${_slider_artefact}/Contents/Resources/licenses"
-                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_slider_licenses}
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_slider_font_licenses}
                         "${_slider_artefact}/Contents/Resources/licenses"
-                    COMMENT "Copying third-party notices into ${_fmt_target} bundle")
+                    COMMENT "Copying embedded font licenses into ${_fmt_target} bundle")
                 if(APPLE)
                     add_custom_command(TARGET ${_fmt_target} POST_BUILD
                         COMMAND /usr/bin/codesign --force --deep --sign - "${_slider_artefact}"

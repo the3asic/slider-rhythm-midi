@@ -548,7 +548,8 @@ static void runAuditV3RegressionTests() {
         }
     }
 
-    // Track reordering, choke targets, undo history and independent pad control.
+    // 11. Swarm 4/6 P1: Undo/Redo, Track Reorder/Remove/Duplicate, GestureSafeSliderAttachment mid-drag destroy,
+    // MidiMapPanel PADS vs LEARN NOTES separation, and MIDI Learn concurrent track-shrink UAF safety.
     {
         auto p = std::make_unique<SliderRhythmMidiProcessor>();
         // Track reorder & remove with chokeMask remapping + Undo/Redo!
@@ -601,6 +602,98 @@ static void runAuditV3RegressionTests() {
         require (p->snapshot()->bindings[0][SliderRhythmMidiProcessor::mute].cc == -1, "V3-11: clearAllBindings failed");
         require (p->undo() && p->snapshot()->bindings[0][SliderRhythmMidiProcessor::mute].cc == 26,
                  "V3-11: Undo clearAllBindings failed to restore bindings");
+
+        // GestureSafeSliderAttachment mid-drag destruction must fire endChangeGesture()!
+        {
+            struct GestureSpy final : public juce::AudioProcessorParameter::Listener {
+                int begins = 0, ends = 0;
+                void parameterValueChanged (int, float) override {}
+                void parameterGestureChanged (int, bool gestureIsStarting) override {
+                    if (gestureIsStarting) ++begins;
+                    else ++ends;
+                }
+            } spy;
+            auto* gParam = p->parameters().getParameter (SliderRhythmMidiProcessor::globalSwingParamId());
+            require (gParam != nullptr, "V3-11: Missing global_swing param");
+            gParam->addListener (&spy);
+            {
+                std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+                ed->setSize (1122, 804);
+                juce::Slider* swingDial = nullptr;
+                std::function<void (juce::Component&)> findSwing = [&] (juce::Component& c) {
+                    if (auto* s = dynamic_cast<juce::Slider*> (&c); s && s->getTooltip().startsWith ("Global Swing"))
+                        swingDial = s;
+                    for (int i = 0; i < c.getNumChildComponents(); ++i) findSwing (*c.getChildComponent (i));
+                };
+                findSwing (*ed);
+                require (swingDial != nullptr, "V3-11: Missing Global Swing dial");
+                const auto pt = swingDial->getLocalBounds().toFloat().getCentre();
+                const auto src = juce::Desktop::getInstance().getMainMouseSource();
+                juce::MouseEvent down (src, pt, juce::ModifierKeys::leftButtonModifier,
+                                       0.0f, 0.0f, 0.0f, 0.0f, 0.0f, swingDial, swingDial,
+                                       juce::Time::getCurrentTime(), pt, juce::Time::getCurrentTime(), 1, false);
+                swingDial->mouseDown (down);
+                // Intentionally destroy editor mid-drag WITHOUT mouseUp!
+            }
+            gParam->removeListener (&spy);
+            require (spy.begins > 0 && spy.ends == spy.begins,
+                     "V3-11: Destroying editor mid-drag leaked an unmatched beginChangeGesture()");
+        }
+
+        // MIDI Learn mouseDown with concurrent track-count shrink must NOT UAF!
+        {
+            p->edit ([] (auto& s) { s.sequence.trackCount = 4; });
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+            ed->setSize (1122, 804);
+            juce::TextButton* learnBtn = nullptr;
+            sliderui::ControlButton* lastTrackMute = nullptr;
+            std::function<void (juce::Component&)> findWidgets = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText() == "LEARN") learnBtn = b;
+                if (auto* bb = dynamic_cast<sliderui::ControlButton*> (&c); bb && bb->getButtonText() == "M") lastTrackMute = bb;
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findWidgets (*c.getChildComponent (i));
+            };
+            findWidgets (*ed);
+            require (learnBtn != nullptr && lastTrackMute != nullptr, "V3-11: Missing LEARN or track M button");
+            learnBtn->onClick();
+            // Shrink tracks on processor right before clicking M on track 4 -> async refresh must not UAF mouseDown!
+            p->edit ([] (auto& s) { s.sequence.trackCount = 2; });
+            const auto pt = lastTrackMute->getLocalBounds().toFloat().getCentre();
+            const auto src = juce::Desktop::getInstance().getMainMouseSource();
+            juce::MouseEvent ev (src, pt, juce::ModifierKeys::leftButtonModifier,
+                                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, lastTrackMute, lastTrackMute,
+                                 juce::Time::getCurrentTime(), pt, juce::Time::getCurrentTime(), 1, false);
+            lastTrackMute->mouseDown (ev);
+            lastTrackMute->mouseUp (ev);
+        }
+
+        // MidiMapPanel overlay opens, toggles PADS / LEARN NOTES, and closes cleanly.
+        {
+            std::unique_ptr<SliderRhythmMidiEditor> ed (dynamic_cast<SliderRhythmMidiEditor*> (p->createEditor()));
+            ed->setSize (1122, 804);
+            juce::TextButton* mapBtn = nullptr;
+            std::function<void (juce::Component&)> findMap = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c); b && b->getButtonText().startsWith ("MIDI MAP")) mapBtn = b;
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findMap (*c.getChildComponent (i));
+            };
+            findMap (*ed);
+            require (mapBtn != nullptr, "V3-11: Missing MAP header button");
+            mapBtn->onClick();
+            juce::TextButton* padsBtn = nullptr;
+            juce::TextButton* learnNotesBtn = nullptr;
+            std::function<void (juce::Component&)> findOverlay = [&] (juce::Component& c) {
+                if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
+                    if (b->getButtonText().startsWith ("PADS:")) padsBtn = b;
+                    if (b->getButtonText().startsWith ("LEARN NOTES:")) learnNotesBtn = b;
+                }
+                for (int i = 0; i < c.getNumChildComponents(); ++i) findOverlay (*c.getChildComponent (i));
+            };
+            findOverlay (*ed);
+            require (padsBtn != nullptr && learnNotesBtn != nullptr, "V3-11: MidiMapPanel overlay controls missing");
+            const bool prevPads = p->isPadControlEnabled();
+            padsBtn->onClick();
+            require (p->isPadControlEnabled() != prevPads, "V3-11: PADS toggle in MidiMapPanel did not update processor");
+            mapBtn->onClick(); // Close overlay
+        }
     }
 
     // 12. Scoped & phase-aligned MIDI export (singleTrackIndex ignores live Solo; startTick preserves odd-length phase).
@@ -695,6 +788,7 @@ static void runAuditV3RegressionTests() {
         juce::AudioBuffer<float> normalAudio (0, 512);
         juce::MidiBuffer midi;
 
+        // 14a: Mapped CC in 0-sample block updates slot and syncs APVTS with zero output and zero heap allocations.
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 127), 0);
         gAllocationCount = 0;
         gCountAllocations = true;
@@ -708,6 +802,7 @@ static void runAuditV3RegressionTests() {
         require (zeroSlot == 13 && slotParam != nullptr && slotParam->get() == 13,
                  "V3-14a: Zero-sample mapped slot CC failed to update snapshot and APVTS");
 
+        // 14b: TGL mute CC in 0-sample block toggles immediately (never swallowed by updateToggleEdgeOnly).
         midi.clear();
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 127), 0);
         zp->processBlock (zeroAudio, midi);
@@ -725,6 +820,7 @@ static void runAuditV3RegressionTests() {
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 0), 0);
         zp->processBlock (zeroAudio, midi);
 
+        // 14c: Armed MIDI Learn in 0-sample block binds CC in Active mode.
         zp->armMidiLearn (1, SliderRhythmMidiProcessor::velocity);
         midi.clear();
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 31, 90), 0);
@@ -737,6 +833,7 @@ static void runAuditV3RegressionTests() {
                  && zp->snapshot()->bindings[1][SliderRhythmMidiProcessor::velocity].cc == 31,
                  "V3-14c: Zero-sample MIDI Learn failed to bind CC");
 
+        // 14d: Armed MIDI Learn in ALL THRU 0-sample block binds TGL mute without poisoning audioToggleLastHigh.
         zp->edit ([] (auto& s) { s.playbackMode = sliderseq::PlaybackMode::thru; s.sequence.tracks[1].muted = false; });
         zp->armMidiLearn (1, SliderRhythmMidiProcessor::mute);
         midi.clear();
@@ -753,6 +850,7 @@ static void runAuditV3RegressionTests() {
         require (zp->snapshot()->sequence.tracks[1].muted,
                  "V3-14d: First press after ALL THRU zero-sample TGL Learn was swallowed by stale toggle edge");
 
+        // 14e: Zero-sample bypass ignores mapped CCs and does NOT consume MIDI Learn.
         zp->armMidiLearn (2, SliderRhythmMidiProcessor::velocity);
         midi.clear();
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 33, 100), 0);
@@ -763,6 +861,7 @@ static void runAuditV3RegressionTests() {
                  "V3-14e: Zero-sample bypass must not consume Learn or mutate mapped controls");
         zp->cancelMidiLearn();
 
+        // 14f: Stuck-note prevention — active long-gate note muted/channel-changed in 0-sample block flushes at sample 0 of next block.
         zp->edit ([] (auto& s) {
             s.playbackMode = sliderseq::PlaybackMode::gen;
             s.sequence.tracks[0].slot = 4;
@@ -779,6 +878,7 @@ static void runAuditV3RegressionTests() {
         trackMidiBalance (midi, balance);
         require (balance[{ 10, 36 }] == 1, "V3-14f: Expected sustained generated kick (ch 10, note 36) to be active");
 
+        // Change track 0 MIDI channel via CC23 in a 0-sample block while (ch 10, note 36) is sounding!
         midi.clear();
         midi.addEvent (juce::MidiMessage::controllerEvent (1, 23, 0), 0);
         gAllocationCount = 0;
@@ -790,6 +890,7 @@ static void runAuditV3RegressionTests() {
         require (zp->snapshot()->sequence.tracks[0].midiChannel == 1,
                  "V3-14f: Zero-sample channel CC did not update track channel");
 
+        // Next non-empty block (stopped) must release the OLD (ch 10, note 36) cleanly at sample 0!
         ph.playing = false;
         midi.clear();
         zp->processBlock (normalAudio, midi);
@@ -804,7 +905,7 @@ static void runAuditV3RegressionTests() {
                  "V3-14f: Zero-sample channel change dropped Note Off for old sustained voice");
     }
 
-    // 15. snapshot() pre-drain version ordering & host APVTS bump parity.
+    // 15. snapshot() pre-drain version ordering & host APVTS bump parity (prevents secondary-snapshot FIFO drain stale UI).
     {
         auto sp = std::make_unique<SliderRhythmMidiProcessor>();
         sp->prepareToPlay (48000.0, 256);
@@ -815,6 +916,7 @@ static void runAuditV3RegressionTests() {
         require (s0->snapshotVersion == sp->stateVersion(),
                  "V3-15: Quiescent snapshotVersion must match stateVersion");
 
+        // Host APVTS change synced inside snapshot() advances snapshotVersion by +1 to avoid redundant redraw.
         if (auto* velP = dynamic_cast<juce::AudioParameterInt*> (sp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "velocity")))) {
             velP->setValueNotifyingHost (velP->convertTo0to1 (77));
         }
@@ -822,6 +924,8 @@ static void runAuditV3RegressionTests() {
         require (sHost->sequence.tracks[0].velocity == 77 && sHost->snapshotVersion == sp->stateVersion(),
                  "V3-15: Host APVTS sync inside snapshot() must keep snapshotVersion aligned with stateVersion");
 
+        // Non-APVTS hardware op (setMidiNote) pushed after sHost: even if a second snapshot drains audioToUiFifo,
+        // stateVersion() remains strictly greater than sHost->snapshotVersion so TrackStrips never stay stale.
         sendCC (*sp, 41, 60, 1);
         const auto sSecondaryDrain = sp->snapshot();
         require (sSecondaryDrain->sequence.tracks[0].midiNote == 60

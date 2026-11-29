@@ -1,85 +1,77 @@
 # Slider Rhythm MIDI
 
-[简体中文 · 下载与安装](README.zh-CN.md)
+[简体中文 · 使用与构建指南](README.zh-CN.md) · [Upstream Compatibility & Parameter Freeze Guide](docs/UPSTREAM_COMPATIBILITY_MIGRATION.md)
 
 Maintained by **Slider Rhythm Lab**.
 
-A performance-first MIDI drum sequencer for Logic Pro and Ableton Live. Instead of programming every beat from scratch on stage, select rhythmic patterns with a fader, switch clock divisions, and shape variations in real time. Each track has 12 pattern slots, including three fill slots, and an editable 1–64 step grid.
+A performance-first MIDI drum sequencer for Logic Pro, Ableton Live, Bitwig, and other AU/VST3 hosts. Ride a 3-zone fader on each drum track to morph between silence/passthrough and 12 rhythmic patterns (including fills), switch clock divisions, dial per-track multi-zone performance macros, and edit full 1–64 step grids in real time.
 
-This plug-in generates MIDI; it has no built-in sounds or audio effects. Put it before a drum instrument and use the instrument's sounds. The project is currently an **early preview**, and broader host compatibility testing is still in progress.
+This plug-in generates and routes MIDI; it has no built-in sounds or audio effects. Place it before a drum instrument and use your instrument's sounds.
 
-## Features
+## Key Features
 
-- 1–16 independent tracks; Kick, Snare, Closed Hat, and Open Hat start presets
-- Twelve selectable patterns per track, including three fills
-- Division choices: 1/3×, 1/2×, 1×, 2×, 3×
-- Editable pattern length (1–64 steps), Shuffle/Swing, modulation, velocity, Mute, and Solo
-- MIDI Learn: click MIDI LEARN, click a control, then move your hardware controller
-- AU MIDI FX for Logic Pro; VST3 for hosts that support plug-in MIDI output
-- Host-synced tempo and project-state recall
-- MIDI note map presets: GM-compatible Logic/Groove Agent/AD2 GM, XLN Addictive Drums 2 Standard (12 tracks), XLN XO eight slots, and editable chromatic pads. XO note mapping needs verification against XO itself
+- **Flat Multi-Track UI (Dark & Light Themes, Zero Keyboard Capture)**
+  - Every track column exposes direct-click `NOTE` (4×4 Drum Pad / 2-octave Keyboard picker, vertical drag to sweep, right-click to type) and `CH` (Channel 1–16 menu), Performance Macro (`EDIT MACRO`), Hero 3-zone fader + dot-matrix Slot Display (opens `SLOT MAP`), 5-segment clock division (`1/3`, `1/2`, `1×`, `2×`, `3×`), sound shaping (`VEL` / `MOD` / `DEPTH` / `SWG`), flattened beat selector, 2×3 timing/routing controls (`GATE`, `LOOP`, `CHOKE`, `VEL %`, `HUMAN`, `DELAY`), and a horizontal left-to-right velocity-bar step sequencer — with zero drawers and zero keyboard capture so DAW Spacebar transport always passes through.
+  - Fits 4 tracks cleanly at `860×540` and 5 tracks at `1122×804` with zero scrollbars, plus responsive `75% / 85% / 100% / 125%` scaling and Dock-safe window sizing.
+- **3-Zone Fader, Slot Map Editor & Per-Track Live MIDI Routing**
+  - Configurable `1..12` active pattern zones inside `SLOT MAP` (ordered bottom-to-top to match fader travel, with live audition, beat quick-step, reorder, add/delete slots, and clear), independent Top end-zone (`THRU` / `MUTE` / `OFF`), Middle zone (`SEQ` / `SEQ+IN`), Bottom `0` end-zone (`MUTE` / `THRU` / `OFF`), top-level unmapped note policy (`OTHER: THRU` / `OTHER: MUTE`), and `MIDI Input Channel Match` (`AUTO` / `OMNI` / `STRICT`) + `Scroll Wheel & Trackpad` controls in Settings.
+- **Unipolar Multi-Zone Performance Macros & Global Swing**
+  - Master `Global Swing` (`-100%` early pull to `+100%` late swing on `16TH` or `8TH` base grid) with per-track `SWG%` depth.
+  - Per-track unipolar `0–100%` Performance Macro with 1–8 configurable range zones (including custom deadzones) and live drag-to-bind onto `VEL`, `DEPTH`, `SWG`, `GATE`, `LOOP`, `RATE`, `VEL %`, or `SLOT`.
+- **Full MIDI Learn & Inspectable MIDI Map (`LEARN` / `MIDI MAP`)**
+  - Click `LEARN`, click any control, and move a hardware CC or pad (click the active orange learn banner or `CANCEL` to exit).
+  - Click `MIDI MAP` to inspect all active bindings, unbind individually or clear all (Undoable), and toggle `PADS: ON/OFF` (runtime pad triggering), `LEARN NOTES: ON/OFF`, and `BTN MODE: TGL/HLD` independently.
+- **Undo / Redo & Non-Destructive Track Management**
+  - Built-in `UNDO` / `REDO` for step painting, `CLR Sxx`, beat/bank preset loading, track duplication, reordering, removal, and clearing bindings.
+  - `MIDI 4 BARS` exports drag-and-drop `.mid` clips (1/2/4/8 bars, all audible tracks or focused track only, optional host loop-phase alignment).
+- **Drum Kit Mapping Presets & Project Recall**
+  - Built-in Kit Maps: GM/Logic/AD2 GM (4-track & 12-track), XLN Addictive Drums 2 Standard (12 tracks, Sidestick note 42 / Flexi 1 note 47), XLN XO (8 slots), Ableton Drum Rack (16 tracks), and custom user Kit Maps, Track Banks, and Beat Presets.
+  - 145 frozen v1.0 AU/VST3 host automation parameters (see [docs/UPSTREAM_COMPATIBILITY_MIGRATION.md](docs/UPSTREAM_COMPATIBILITY_MIGRATION.md)).
 
-## Beat presets
+## Quick Start
 
-Click the beat name above the step editor to open **Factory Beats**, **My Beats**, or **Save Current Beat As…**. Loading replaces the selected fader slot on that track. Edits and loaded slots are saved with the DAW project. Saved presets are available across projects on the same computer. My Beats groups new saves by their source track name and lists earlier ungrouped saves under Unsorted (older presets).
+### Logic Pro (AU MIDI FX)
+1. Create a Software Instrument track with a drum kit (Drum Machine Designer, Ultrabeat, AD2, etc.).
+2. Insert **Slider Rhythm MIDI** in the **MIDI FX** slot above the instrument.
+3. Press Play with `BYPASS` off (default notes 36, 38, 42, 46 on MIDI channel 10; pick a Kit Map or click `NOTE`/`CH` on any track column).
+4. To capture MIDI into a region, enable `Record MIDI to Track Here` from the MIDI FX slot menu and record, or drag directly from `MIDI 4 BARS`.
+5. Turn on `BYPASS` when playing back a recorded region to pass notes straight through without double triggering.
 
-## Logic Pro quick start
+### Ableton Live (VST3)
+1. Load **Slider Rhythm MIDI** (VST3) on MIDI Track 1.
+2. On MIDI Track 2, load Drum Rack (or another drum instrument), set `MIDI From` to Track 1 + `Slider Rhythm MIDI`, and set Monitor to `In` (or arm Track 2).
+3. Start transport with `BYPASS` off. Ableton Live's CH 1 incoming notes automatically match tracks under the default `AUTO` channel match setting.
 
-1. Create a Software Instrument track and insert Ultrabeat as the instrument.
-2. Insert Slider Rhythm MIDI in the MIDI FX slot above Ultrabeat.
-3. Press Play in `LIVE GENERATE` mode. The default notes are 36, 38, 42, and 46 on MIDI channel 10; adjust track notes to match your kit.
-4. To record generated notes into a MIDI region, choose `Record MIDI to Track Here` from the plug-in slot's menu, arm the track, and record.
-5. For playback of that region, switch to `PLAY RECORDED MIDI` to prevent double triggering.
+## Build & Test from Source
 
-A project tester confirmed that Logic records MIDI when `Record MIDI to Track Here` is enabled. A reproducible release test across a clean Logic project is still pending.
+Requirements: CMake 3.22+, C++20 compiler (Xcode/Clang on macOS, Visual Studio 2022 on Windows), and JUCE 9.0.2 (fetched automatically at pinned commit `72782788ce18c2d4d760b28e0921d6ffc6431102`, or pass `-DJUCE_DIR=/path/to/JUCE`).
 
-## Download and install
-
-[Download the Apple Silicon preview ZIP](https://github.com/zengyug-web/slider-rhythm-midi/releases/download/v0.1.0-alpha.3/Slider-Rhythm-MIDI-v0.1.0-alpha.3-macOS-arm64.zip). Quit your DAW, unzip, and copy the appropriate bundle:
-
-- Logic Pro (AU MIDI FX): copy the `.component` to `~/Library/Audio/Plug-Ins/Components/`.
-- VST3 hosts: copy the `.vst3` to `~/Library/Audio/Plug-Ins/VST3/`.
-
-Create the destination folder if necessary. Reopen your DAW and rescan as needed. This preview is ad-hoc signed and has no Apple notarization, so a downloaded bundle may be blocked by macOS or the host.
-
-### Windows x64 VST3 preview
-
-[Download the Windows x64 ZIP](https://github.com/zengyug-web/slider-rhythm-midi/releases/download/v0.1.0-alpha.4/Slider-Rhythm-MIDI-v0.1.0-alpha.4-Windows-x64.zip). The package contains the compiled VST3 and bilingual installation instructions.
-
-1. Close your DAW and extract the ZIP.
-2. Copy the entire `Slider Rhythm MIDI.vst3` folder into `C:\Program Files\Common Files\VST3`. Windows may request administrator permission.
-3. Reopen your 64-bit Windows DAW and rescan VST3 plug-ins.
-4. Load Slider Rhythm MIDI, route its MIDI output to a drum instrument, select `LIVE GENERATE`, and start host playback.
-
-For **Ableton Live**, put this VST3 on one MIDI track. On a second MIDI track, select the first track in the upper `MIDI From` selector and Slider Rhythm MIDI in the lower selector. Set Monitor to `In` and load Drum Rack or another drum instrument on that receiving track. This follows [Ableton's MIDI output routing guide](https://help.ableton.com/hc/en-us/articles/209070189-Accessing-the-MIDI-output-of-a-VST-plug-in). The plug-in's Live routing still needs session testing.
-
-The default four tracks send notes 36, 38, 42 and 46 on MIDI channel 10. Adjust each track's `MIDI NOTE` and `CH` controls or select a map preset to match your drum kit.
-
-**Verification status:** native Windows x64 compilation, sequencer tests, MIDI Learn checks and preset/project persistence tests passed. Windows DAW loading, controller access, MIDI routing and recording remain unverified. The preview is unsigned. Include your Windows version, DAW version and reproduction steps when [reporting an issue](https://github.com/zengyug-web/slider-rhythm-midi/issues).
-
-## Build from source
-
-Requirements: CMake 3.22 or newer and JUCE 9.0.2. Use Xcode on macOS, or Visual Studio 2022 with Desktop development with C++ on Windows. CMake fetches JUCE 9.0.2 unless `JUCE_DIR` points to a local checkout.
-
+### Using CMake Presets (Recommended)
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release --parallel
+cmake --preset upstream
+cmake --build --preset upstream --parallel
+ctest --preset upstream --output-on-failure
 ```
 
-Build artifacts are under `build/SliderRhythmMidi_artefacts/Release/`. For local use, copy the AU component into `~/Library/Audio/Plug-Ins/Components/` and rescan Logic. You can validate AU discovery with `auval -v aumi SlrM Slrh`.
+### Manual CMake (macOS / Windows)
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSLIDER_BUILD_MIDI_LEARN_TESTS=ON
+cmake --build build --config Release --parallel
+ctest --test-dir build -C Release --output-on-failure
+```
 
-On Windows, configure with `cmake -S . -B build -A x64`, then run `cmake --build build --config Release --parallel`. To build and run the tests, configure with `-DSLIDER_BUILD_MIDI_LEARN_TESTS=ON` and run `ctest --test-dir build -C Release --output-on-failure`.
+Install built bundles on macOS:
+- AU MIDI FX: copy `.component` to `~/Library/Audio/Plug-Ins/Components/` and validate with `auval -v aumi SlrM Slrh`.
+- VST3: copy `.vst3` to `~/Library/Audio/Plug-Ins/VST3/`.
 
-## Status and limitations
+Install on Windows (64-bit):
+- Copy `Slider Rhythm MIDI.vst3` to `C:\Program Files\Common Files\VST3\`.
 
-- AU format validation passed on one Apple Silicon Mac with macOS 27.2 and Logic Pro 13 installed.
-- macOS AU and VST3 build for arm64. The Windows preview provides an x64 VST3. Intel macOS and Windows host compatibility remain unverified.
-- A user confirmed Logic MIDI recording with `Record MIDI to Track Here`, but repeatable clean-project testing and Ableton Live routing are still pending.
+## Verification Status
 
-## License
+- Automated coverage (macOS arm64 Clang & CI): `-Wall -Wextra` clean builds, full sequencer math suite, real-time zero-allocation / concurrency / MIDI lifecycle / persistence / UI layout & Undo suite, ASan/UBSan + TSan sanitizer runs, Steinberg VST3 `validator`, `auval`, and `codesign --verify --deep --strict`.
+- Real-host verification on macOS Apple Silicon (Standalone, Logic Pro AU MIDI FX, Ableton Live VST3, Bitwig Studio VST3) has passed; Windows real-host and live XLN kit checks remain tracked in [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md).
 
-This project is licensed under **AGPL-3.0-only**. See [LICENSE](LICENSE). JUCE 9.0.2 is used under its AGPLv3 option.
+## License & Third-Party Notices
 
-## Contributing
-
-Bug reports with macOS, host and plug-in versions, reproduction steps, expected behavior, and actual behavior are welcome after the first public release.
+Licensed under **AGPL-3.0-only** ([LICENSE](LICENSE)). See [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) for JUCE 9.0.2 (AGPLv3), Steinberg VST3 SDK (MIT), Geist font (SIL OFL 1.1, [Assets/Fonts/Geist-OFL.txt](Assets/Fonts/Geist-OFL.txt)), and Spleen bitmap font (BSD 2-Clause, [Assets/Fonts/Spleen-BSD2.txt](Assets/Fonts/Spleen-BSD2.txt)).

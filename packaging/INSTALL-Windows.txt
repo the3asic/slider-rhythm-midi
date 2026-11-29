@@ -1,4 +1,4 @@
-Slider Rhythm MIDI - Windows x64 VST3 preview
+Slider Rhythm MIDI - Windows x64 VST3
 Slider Rhythm Lab
 AGPL-3.0-only
 
@@ -9,28 +9,31 @@ Installation
    Administrator permission may be requested for this location.
 3. Reopen your 64-bit Windows DAW and rescan VST3 plug-ins.
 4. Load Slider Rhythm MIDI and route its MIDI output to a drum instrument.
-   In Ableton Live: load this VST3 on a MIDI track; on a second MIDI track,
-   choose the first track and this plug-in under MIDI From, set Monitor In,
-   and add your drum instrument. Host routing needs real-session verification.
-5. Switch to LIVE GENERATE and start the host transport.
-   To replay recorded regions without extra generated notes, use PLAY RECORDED MIDI.
+   In Ableton Live: load this VST3 on MIDI Track 1; on MIDI Track 2,
+   choose Track 1 and Slider Rhythm MIDI under MIDI From, set Monitor In,
+   and add Drum Rack or your drum instrument.
+5. Keep BYPASS off and start the host transport.
+   To replay recorded regions without extra generated notes, turn BYPASS on.
+   Click LEARN then any control to bind hardware CCs or pads; open MIDI MAP to inspect/unbind.
 
-This unsigned preview has automated build/test coverage. Windows DAW loading,
-audio/MIDI routing and recording have not yet been verified in a real host.
-Default drum notes: 36, 38, 42, 46 on channel 10; adjust to your kit.
+This unsigned build passes automated Windows x64 compilation, sequencer,
+real-time, MIDI Learn, and persistence checks. Real Windows DAW loading,
+routing, and recording verification is tracked in RELEASE_CHECKLIST.md.
+Default drum notes: 36, 38, 42, 46 on channel 10; click NOTE or CH directly on
+any track column or select a Kit Map preset to match your kit.
 
-安装
+安装说明
 1. 退出宿主，解压 ZIP。
-2. 将整个 Slider Rhythm MIDI.vst3 文件夹复制到
+2. 将整个 Slider Rhythm MIDI.vst3 文件夹复制到：
    C:\Program Files\Common Files\VST3\
    写入该目录可能需要管理员许可。
-3. 重启 64 位 Windows 宿主，重新扫描 VST3。
+3. 重启 64 位 Windows 宿主并重新扫描 VST3。
 4. 加载插件，将其 MIDI 输出路由给鼓乐器轨。
-5. 切换到 LIVE GENERATE 并启动宿主播放。
-   回放录好的 MIDI 时切到 PLAY RECORDED MIDI。
-此测试包未经签名，Windows 宿主内的加载、路由和录音仍待实测。
+5. 保持 BYPASS 关闭并启动宿主播放；回放录好的 MIDI 时打开 BYPASS。
+   点击顶部 LEARN 再点界面控件即可绑定硬件 CC 或打击垫；点击 MIDI MAP 查看与解绑。
+默认鼓组音符为通道 10 的 36、38、42、46，可直接点击轨道列上的 NOTE / CH 或切换映射预设。
 
-Source and feedback / 源码与反馈
+Source, licenses and feedback / 源码、许可证与反馈
 https://github.com/zengyug-web/slider-rhythm-midi
 https://github.com/zengyug-web/slider-rhythm-midi/issues
-SOURCE-COMMIT.txt identifies the exact source used for this build.
+See LICENSE, THIRD-PARTY-NOTICES.txt, licenses/, and SOURCE-COMMIT.txt in this package.
