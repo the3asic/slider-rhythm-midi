@@ -69,7 +69,6 @@ public:
         g.drawLine ({ at (pointerAngle, radius * .27f), at (pointerAngle, radius * .83f) }, 2.2f);
     }
 };
-DrumMachineLookAndFeel drumMachineLookAndFeel;
 
 class CompactButtonLookAndFeel final : public DrumMachineLookAndFeel {
 public:
@@ -77,7 +76,6 @@ public:
         return juce::Font (juce::FontOptions (11.0f, juce::Font::bold));
     }
 };
-CompactButtonLookAndFeel compactButtonLookAndFeel;
 
 class PatternFaderLookAndFeel final : public DrumMachineLookAndFeel {
 public:
@@ -119,7 +117,6 @@ public:
             g.drawHorizontalLine (static_cast<int> (cap.getY()) + ridge, cap.getX() + 5, cap.getRight() - 5);
     }
 };
-PatternFaderLookAndFeel patternFaderLookAndFeel;
 
 class LearnableSlider final : public juce::Slider {
 public:
@@ -173,6 +170,12 @@ void label (juce::Label& component, const juce::String& text, juce::Component& p
     parent.addAndMakeVisible (component);
 }
 
+void leaveKeyboardWithHost (juce::Component& component) {
+    component.setWantsKeyboardFocus (false);
+    component.setMouseClickGrabsKeyboardFocus (false);
+    for (auto* child : component.getChildren()) leaveKeyboardWithHost (*child);
+}
+
 void rotary (juce::Slider& slider, double minimum, double maximum, double initial, juce::Component& parent) {
     slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     slider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 48, 18);
@@ -184,6 +187,12 @@ void rotary (juce::Slider& slider, double minimum, double maximum, double initia
     parent.addAndMakeVisible (slider);
 }
 }
+
+struct SliderRhythmMidiEditor::LookAndFeelResources {
+    DrumMachineLookAndFeel main;
+    CompactButtonLookAndFeel compactButton;
+    PatternFaderLookAndFeel patternFader;
+};
 
 class SliderRhythmMidiEditor::TrackStrip final : public juce::Component {
 public:
@@ -208,7 +217,8 @@ public:
         bool held = false;
     };
 
-    TrackStrip (SliderRhythmMidiProcessor& owner, int number) : processor (owner), index (number) {
+    TrackStrip (SliderRhythmMidiProcessor& owner, int number, std::shared_ptr<LookAndFeelResources> styles)
+        : processor (owner), index (number), lookAndFeel (std::move (styles)) {
         label (title, "", *this); label (velocityCaption, "VELOCITY", *this); label (grooveCaption, "SHUFFLE / SWING", *this);
         label (noteCaption, "MIDI NOTE", *this); label (channelCaption, "CH", *this);
         label (lengthCaption, "LENGTH", *this); label (modCaption, "MOD AMT", *this);
@@ -229,13 +239,13 @@ public:
         muteSolo.interceptLearn = [this] { return intercept (SliderRhythmMidiProcessor::mute); };
 
         slot.setSliderStyle (juce::Slider::LinearVertical);
-        slot.setLookAndFeel (&patternFaderLookAndFeel);
+        slot.setLookAndFeel (&lookAndFeel->patternFader);
         slot.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 44, 18);
         slot.setRange (1, 12, 1);slot.setColour (juce::Slider::thumbColourId, orange);
         addAndMakeVisible (slot);
         for (int i = 0; i < 5; ++i) {
             rateButtons[static_cast<size_t> (i)].setButtonText (rateLabels[static_cast<size_t> (i)]);
-            rateButtons[static_cast<size_t> (i)].setLookAndFeel (&compactButtonLookAndFeel);
+            rateButtons[static_cast<size_t> (i)].setLookAndFeel (&lookAndFeel->compactButton);
             rateButtons[static_cast<size_t> (i)].interceptLearn = [this] { return intercept (SliderRhythmMidiProcessor::rate); };
             addAndMakeVisible (rateButtons[static_cast<size_t> (i)]);
             rateButtons[static_cast<size_t> (i)].onClick = [this, i] {
@@ -270,6 +280,14 @@ public:
             addAndMakeVisible (button);
         }
         refresh();
+    }
+
+    ~TrackStrip() override {
+        if (activeSaveDialog != nullptr)
+            activeSaveDialog->exitModalState (0);
+        slot.setLookAndFeel (nullptr);
+        for (auto& button : rateButtons)
+            button.setLookAndFeel (nullptr);
     }
 
     void refresh() {
@@ -389,9 +407,10 @@ private:
         menu.addSubMenu ("My Beats", user, user.getNumItems() > 0);
 
         juce::Component::SafePointer<TrackStrip> safe (this);
-        menu.setLookAndFeel (&drumMachineLookAndFeel);
+        auto sharedLnf = lookAndFeel;
+        menu.setLookAndFeel (&sharedLnf->main);
         menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (&patternName),
-                            [safe, targetSlot, destination, current = std::move (current), choices = std::move (choices)] (int result) {
+                            [safe, sharedLnf, targetSlot, destination, current = std::move (current), choices = std::move (choices)] (int result) {
             if (safe == nullptr || result == 0)
                 return;
             if (result == 1)
@@ -409,18 +428,22 @@ private:
     }
 
     void saveBeatAs (int targetSlot, sliderseq::Pattern beat, const juce::File& destination) {
+        auto sharedLnf = lookAndFeel;
         auto dialog = std::make_unique<juce::AlertWindow> (
             "Save Beat Preset", "Name the beat from slot " + juce::String (targetSlot + 1) + ".",
             juce::MessageBoxIconType::NoIcon, this);
-        dialog->setLookAndFeel (&drumMachineLookAndFeel);
+        dialog->setLookAndFeel (&sharedLnf->main);
         dialog->addTextEditor ("name", juce::String (beat.name), "Preset name");
         dialog->addButton ("Save", 1, juce::KeyPress (juce::KeyPress::returnKey));
         dialog->addButton ("Cancel", 0, juce::KeyPress (juce::KeyPress::escapeKey));
-        auto* window = dialog.release();
+        juce::Component::SafePointer<juce::AlertWindow> window (dialog.release());
+        activeSaveDialog = window;
         juce::Component::SafePointer<TrackStrip> safe (this);
         window->enterModalState (true, juce::ModalCallbackFunction::create (
-            [safe, window, targetSlot, destination, beat = std::move (beat)] (int result) mutable {
-                if (safe == nullptr || result != 1)
+            [safe, sharedLnf, window, targetSlot, destination, beat = std::move (beat)] (int result) mutable {
+                if (window != nullptr)
+                    window->setLookAndFeel (nullptr);
+                if (safe == nullptr || window == nullptr || result != 1)
                     return;
                 const auto name = window->getTextEditorContents ("name").trim().substring (0, 48);
                 if (name.isEmpty())
@@ -436,6 +459,8 @@ private:
     }
     SliderRhythmMidiProcessor& processor;
     int index;
+    std::shared_ptr<LookAndFeelResources> lookAndFeel;
+    juce::Component::SafePointer<juce::AlertWindow> activeSaveDialog;
     juce::Label title,velocityCaption,grooveCaption,noteCaption,channelCaption,lengthCaption,modCaption;
     LearnableSlider velocity,groove,slot,note,channel,modAmount,length;
     std::array<LearnableButton,5> rateButtons;
@@ -447,8 +472,8 @@ private:
 };
 
 SliderRhythmMidiEditor::SliderRhythmMidiEditor (SliderRhythmMidiProcessor& owner)
-    : AudioProcessorEditor (&owner), processor (owner) {
-    setLookAndFeel (&drumMachineLookAndFeel);
+    : AudioProcessorEditor (&owner), processor (owner), lookAndFeel (std::make_shared<LookAndFeelResources>()) {
+    setLookAndFeel (&lookAndFeel->main);
     addAndMakeVisible (addTrack);addAndMakeVisible (removeTrack);addAndMakeVisible (learn);addAndMakeVisible (playbackMode);
     addAndMakeVisible (status);
     drumMap.addItem ("MAP: GM (Logic / Groove Agent / AD2 GM)", 1);
@@ -487,40 +512,57 @@ SliderRhythmMidiEditor::SliderRhythmMidiEditor (SliderRhythmMidiProcessor& owner
     startTimerHz (8);
 }
 
-SliderRhythmMidiEditor::~SliderRhythmMidiEditor() {stopTimer();viewport.setViewedComponent (nullptr,false);}
+SliderRhythmMidiEditor::~SliderRhythmMidiEditor() {
+    stopTimer();
+    strips.clear();
+    stripContent.removeAllChildren();
+    viewport.setViewedComponent (nullptr, false);
+    setLookAndFeel (nullptr);
+}
 
 void SliderRhythmMidiEditor::rebuildStrips() {
     stripContent.removeAllChildren();strips.clear();
     const bool firstLayout = shownTrackCount == 0;
     shownTrackCount=processor.snapshot()->sequence.trackCount;
     for (int i=0;i<shownTrackCount;++i) {
-        auto strip=std::make_unique<TrackStrip> (processor,i);
-        strip->onControlLearn = [this] (int track, SliderRhythmMidiProcessor::Control control) {
-            if (! choosingLearnTarget && processor.getLearnTarget() < 0) return false;
-            choosingLearnTarget = false;
-            processor.armMidiLearn (track, control);
-            timerCallback();
+        auto strip=std::make_unique<TrackStrip> (processor, i, lookAndFeel);
+        strip->onControlLearn = [editor = juce::Component::SafePointer<SliderRhythmMidiEditor> (this)]
+                                (int track, SliderRhythmMidiProcessor::Control control) {
+            if (editor == nullptr || (! editor->choosingLearnTarget && editor->processor.getLearnTarget() < 0))
+                return false;
+            if (track < editor->processor.snapshot()->sequence.trackCount) {
+                editor->choosingLearnTarget = false;
+                editor->processor.armMidiLearn (track, control);
+            }
             return true;
         };
         stripContent.addAndMakeVisible (*strip);strips.push_back (std::move (strip));
     }
+    leaveKeyboardWithHost (*this);
     const auto& displays = juce::Desktop::getInstance().getDisplays();
     const auto* display = firstLayout ? displays.getPrimaryDisplay()
                                       : displays.getDisplayForRect (getScreenBounds());
     const int widthLimit = display != nullptr
-        ? std::clamp (display->userArea.getWidth() - 32, minWindowWidth, maxWindowWidth)
+        ? std::clamp (static_cast<int> (display->userBounds.getWidth()) - 32, minWindowWidth, maxWindowWidth)
         : maxWindowWidth;
     const int width = std::clamp (shownTrackCount * trackWidth + windowGutter,
                                   minWindowWidth, widthLimit);
     const int height = firstLayout ? trackHeight + windowChromeHeight : getHeight();
     setSize (width, height);
     resized();
+    lastSeenVersion = processor.stateVersion();
 }
 
 void SliderRhythmMidiEditor::timerCallback() {
+    const uint64_t currentVersion = processor.stateVersion();
+    const bool stateChanged = currentVersion != lastSeenVersion;
     const auto state = processor.snapshot();
-    if (shownTrackCount!=state->sequence.trackCount)rebuildStrips();
-    for (auto& strip:strips)strip->refresh();
+    if (shownTrackCount != state->sequence.trackCount) {
+        rebuildStrips();
+    } else if (stateChanged) {
+        for (auto& strip : strips) strip->refresh();
+        lastSeenVersion = currentVersion;
+    }
     const int armedTarget = processor.getLearnTarget();
     const bool armed = armedTarget >= 0;
     const juce::String learnedControl = armed ? controlNames[static_cast<size_t> (armedTarget % SliderRhythmMidiProcessor::controlCount)] : "";

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <juce_core/juce_core.h>
+#include "SafeFileIO.h"
 #include "SequencerEngine.h"
 
 namespace patternpresets {
@@ -12,8 +13,7 @@ inline juce::File folder() {
 
 inline juce::File trackFolder (const juce::String& trackName, int trackIndex,
                                const juce::File& directory = folder()) {
-    const auto name = juce::File::createLegalFileName (trackName.trim()).trimCharactersAtStart (".");
-    return directory.getChildFile (name.isNotEmpty() ? name : "TRACK " + juce::String (trackIndex + 1));
+    return safeio::safeChildFolder (directory, trackName, "TRACK " + juce::String (trackIndex + 1));
 }
 
 inline std::vector<sliderseq::Pattern> load (const juce::File& directory = folder()) {
@@ -62,7 +62,7 @@ inline bool save (const sliderseq::Pattern& preset, const juce::File& directory 
     for (const auto enabled : preset.steps)
         steps += enabled ? "1" : "0";
     xml.setAttribute ("steps", steps);
-    return directory.getChildFile (juce::Uuid().toString() + ".xml").replaceWithText (xml.toString());
+    return safeio::atomicWriteText (directory.getChildFile (juce::Uuid().toString() + ".xml"), xml.toString());
 }
 
 } // namespace patternpresets

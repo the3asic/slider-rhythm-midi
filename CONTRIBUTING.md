@@ -1,7 +1,11 @@
 # Contributing
 
-Thanks for helping improve Slider Rhythm MIDI. Please search existing issues before opening a new one. For a bug, include the plug-in commit or version, macOS and DAW versions, instrument/kit, exact steps, expected result, and actual result. For MIDI mapping issues, include MIDI note numbers and the target instrument's selected mapping preset.
+Thanks for helping improve Slider Rhythm MIDI. Please search existing issues before opening a new one. For a bug report, include the plug-in commit or version, OS and DAW versions, instrument/kit, exact reproduction steps, expected result, and actual result. For MIDI mapping issues, include MIDI note numbers and the active Kit Mapping preset.
 
-For code changes, describe the behavior change, build AU and VST3 on macOS, and run the MIDI Learn and sequencer tests. Keep audio-thread work bounded and avoid introducing allocations in `processBlock`.
+## Development Workflow
+
+1. Configure and build with tests enabled (`cmake --preset upstream && cmake --build --preset upstream --parallel`).
+2. Run `ctest --preset upstream --output-on-failure` and ensure zero compiler warnings (`-Wall -Wextra` on Clang/GCC, `/W4` on MSVC).
+3. Keep audio-thread work strictly bounded and allocation-free (`processBlock` / `processBlockBypassed`).
 
 By contributing, you agree that your contribution is licensed under the repository's AGPL-3.0-only license.

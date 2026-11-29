@@ -1,0 +1,46 @@
+name: macOS AU & VST3 CI
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build (Upstream Preset)
+        run: |
+          cmake --preset upstream
+          cmake --build --preset upstream --parallel 4
+      - name: Run CTest (Upstream Preset)
+        run: ctest --preset upstream --output-on-failure --no-tests=error
+      - name: Verify Bundle Signatures & License Assets
+        run: |
+          AU="build/upstream/SliderRhythmMidi_artefacts/Release/AU/Slider Rhythm MIDI.component"
+          VST3="build/upstream/SliderRhythmMidi_artefacts/Release/VST3/Slider Rhythm MIDI.vst3"
+          codesign --verify --deep --strict "$AU"
+          codesign --verify --deep --strict "$VST3"
+          for bundle in "$AU" "$VST3"; do
+            test -f "$bundle/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt"
+          done
+          test -f "$VST3/Contents/Resources/moduleinfo.json"
+      - name: Validate AU via auval
+        run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          ditto "build/upstream/SliderRhythmMidi_artefacts/Release/AU/Slider Rhythm MIDI.component" \
+                "$HOME/Library/Audio/Plug-Ins/Components/Slider Rhythm MIDI.component"
+          for attempt in 1 2 3 4 5; do
+            if pgrep -x AudioComponentRegistrar >/dev/null; then
+              killall -9 AudioComponentRegistrar
+            fi
+            if auval -a | grep -q "aumi SlrM Slrh"; then
+              break
+            fi
+            sleep 2
+          done
+          auval -v aumi SlrM Slrh
