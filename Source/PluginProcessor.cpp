@@ -2611,10 +2611,13 @@ bool SliderRhythmMidiProcessor::isPotentialControlMessage (const uint8_t* data, 
 
 std::shared_ptr<const SliderRhythmMidiProcessor::Snapshot> SliderRhythmMidiProcessor::snapshot() {
     std::lock_guard<std::mutex> lock (messageMutex);
+    // Capture version BEFORE draining audioToUiFifo so any op pushed after the drain advances version past snapVer.
+    uint64_t snapVer = version.load (std::memory_order_acquire);
     drainAudioToUiLocked();
-    syncApvtsToSnapshotLocked();
+    if (syncApvtsToSnapshotLocked())
+        ++snapVer;
     auto out = std::make_shared<Snapshot> (messageState);
-    out->snapshotVersion = version.load (std::memory_order_acquire);
+    out->snapshotVersion = snapVer;
     return out;
 }
 
@@ -3573,10 +3576,28 @@ bool SliderRhythmMidiProcessor::applyIncomingControl (const uint8_t* data, int n
 }
 
 void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& midi, bool bypassed) noexcept {
-    // Capture critical Note Offs, pedal releases, panic CCs, and HLD control releases even in 0-sample host callbacks
-    // so they are cleanly emitted at sample 0 of the next non-zero block instead of leaking stuck voices.
+    // Capture mapped CC/Learn state changes (when not bypassed), critical Note Offs, pedal releases, panic CCs,
+    // and HLD control releases in 0-sample host callbacks, deferring any resulting tier-1 releases to sample 0
+    // of the next non-zero block without leaking stuck voices or leaving output events in a 0-sample buffer.
+    outputMidi.clear();
+    if (! bypassed) {
+        size_t ignoredAuditionCount = 0;
+        if (pendingFlushOnNextBlock.exchange (false, std::memory_order_acq_rel)) {
+            flushAllActiveNotes (0, outputMidi);
+            flushAuditionVoice (0, outputMidi, &ignoredAuditionCount);
+            flushAllPassedThruNotes (0, outputMidi, false);
+            flushPedals (0, outputMidi);
+        }
+        syncFromUi (outputMidi);
+        allThruActive.store (audioState.render.playbackMode == sliderseq::PlaybackMode::thru, std::memory_order_release);
+    }
+    const bool allThru = audioState.render.playbackMode == sliderseq::PlaybackMode::thru;
+
     for (const auto meta : midi) {
         if (meta.numBytes != 3 || meta.data == nullptr) continue;
+        if (! bypassed && applyIncomingControl (meta.data, 3, 0, outputMidi, ! allThru))
+            continue;
+
         const uint8_t status = static_cast<uint8_t> (meta.data[0] & 0xf0u);
         const int ch = static_cast<int> ((meta.data[0] & 0x0fu) + 1);
         const int d1 = static_cast<int> (meta.data[1] & 0x7fu);
@@ -3584,7 +3605,7 @@ void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& m
         const size_t idx = voiceKey (ch, d1);
 
         if (status == 0x80u || (status == 0x90u && d2 == 0)) {
-            if (heldNoteControlTrack[idx] != 0u) {
+            if (bypassed && heldNoteControlTrack[idx] != 0u) {
                 const int heldTrack = static_cast<int> (heldNoteControlTrack[idx]) - 1;
                 const uint8_t heldKind = heldNoteControlKind[idx];
                 heldNoteControlTrack[idx] = 0u;
@@ -3597,7 +3618,7 @@ void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& m
                 pushAudioToUiOp (op);
                 continue;
             }
-            if (suppressedNotePickerReleases[idx] > 0u) {
+            if (bypassed && suppressedNotePickerReleases[idx] > 0u) {
                 --suppressedNotePickerReleases[idx];
                 continue;
             }
@@ -3619,7 +3640,7 @@ void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& m
                 enqueuePendingRelease (meta.data[0], meta.data[1], meta.data[2]);
             }
         } else if (status == 0xb0u) {
-            if (d2 < 64 && heldCcControlTrack[idx] != 0u) {
+            if (bypassed && d2 < 64 && heldCcControlTrack[idx] != 0u) {
                 const int heldTrack = static_cast<int> (heldCcControlTrack[idx]) - 1;
                 const uint8_t heldKind = heldCcControlKind[idx];
                 heldCcControlTrack[idx] = 0u;
@@ -3632,7 +3653,8 @@ void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& m
                 pushAudioToUiOp (op);
                 continue;
             }
-            updateToggleEdgeOnly (ch, d1, d2);
+            if (bypassed)
+                updateToggleEdgeOnly (ch, d1, d2);
             if (d1 == 64 && d2 < 64 && sustainPedalDown[static_cast<size_t> (ch - 1)] != 0u) {
                 sustainPedalDown[static_cast<size_t> (ch - 1)] = 0u;
                 enqueuePendingRelease (meta.data[0], meta.data[1], meta.data[2]);
@@ -3659,6 +3681,15 @@ void SliderRhythmMidiProcessor::handleZeroSampleBlock (const juce::MidiBuffer& m
             }
         }
     }
+
+    // Transfer any tier-1 Note Off / pedal releases emitted during syncFromUi / applyIncomingControl into lossless queues.
+    for (const auto meta : outputMidi) {
+        if (meta.numBytes == 3 && meta.data != nullptr) {
+            jassert (midiMessagePriorityTier (meta.data, 3) == 1);
+            enqueuePendingRelease (meta.data[0], meta.data[1], meta.data[2]);
+        }
+    }
+    outputMidi.clear();
 }
 
 void SliderRhythmMidiProcessor::updateActiveSteps (double tick, bool playing) noexcept {

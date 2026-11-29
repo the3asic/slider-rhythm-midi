@@ -765,4 +765,172 @@ static void runAuditV3RegressionTests() {
             verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "macro"), 0, 100, upstreamcompat::kAuHintGen3TrackMacro);
         }
     }
+
+    // 14. Zero-sample processBlock: mapped CC, TGL toggle, MIDI Learn (Active & ALL THRU), stuck-note safety, bypass isolation, 0-alloc, APVTS parity.
+    {
+        auto zp = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.bpm = 120.0;
+        ph.ppq = 0.0;
+        ph.playing = false;
+        zp->setPlayHead (&ph);
+        zp->prepareToPlay (48000.0, 512);
+        zp->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::slot] = { 21, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false };
+            s.bindings[0][SliderRhythmMidiProcessor::mute] = { 22, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false };
+            s.bindings[0][SliderRhythmMidiProcessor::channel] = { 23, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false };
+            s.sequence.tracks[0].gateTicks = 288;
+            s.sequence.tracks[0].slot = 4;
+            s.sequence.tracks[0].muted = false;
+        });
+
+        juce::AudioBuffer<float> zeroAudio (0, 0);
+        juce::AudioBuffer<float> normalAudio (0, 512);
+        juce::MidiBuffer midi;
+
+        // 14a: Mapped CC in 0-sample block updates slot and syncs APVTS with zero output and zero heap allocations.
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 127), 0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        zp->processBlock (zeroAudio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0, "V3-14a: Zero-sample mapped CC allocated heap memory");
+        require (midi.isEmpty(), "V3-14a: Zero-sample processBlock must leave MIDI output empty");
+        zp->syncAudioCcToApvts();
+        const int zeroSlot = zp->snapshot()->sequence.tracks[0].slot;
+        auto* slotParam = dynamic_cast<juce::AudioParameterInt*> (zp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "slot")));
+        require (zeroSlot == 13 && slotParam != nullptr && slotParam->get() == 13,
+                 "V3-14a: Zero-sample mapped slot CC failed to update snapshot and APVTS");
+
+        // 14b: TGL mute CC in 0-sample block toggles immediately (never swallowed by updateToggleEdgeOnly).
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 127), 0);
+        zp->processBlock (zeroAudio, midi);
+        require (midi.isEmpty() && zp->snapshot()->sequence.tracks[0].muted,
+                 "V3-14b: Zero-sample TGL mute press was swallowed");
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 0), 0);
+        zp->processBlock (zeroAudio, midi);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 127), 0);
+        zp->processBlock (zeroAudio, midi);
+        require (! zp->snapshot()->sequence.tracks[0].muted,
+                 "V3-14b: Zero-sample TGL mute second press failed to unmute");
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 0), 0);
+        zp->processBlock (zeroAudio, midi);
+
+        // 14c: Armed MIDI Learn in 0-sample block binds CC in Active mode.
+        zp->armMidiLearn (1, SliderRhythmMidiProcessor::velocity);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 31, 90), 0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        zp->processBlock (zeroAudio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0, "V3-14c: Zero-sample MIDI Learn allocated heap memory");
+        require (zp->getLearnTarget() == -1
+                 && zp->snapshot()->bindings[1][SliderRhythmMidiProcessor::velocity].cc == 31,
+                 "V3-14c: Zero-sample MIDI Learn failed to bind CC");
+
+        // 14d: Armed MIDI Learn in ALL THRU 0-sample block binds TGL mute without poisoning audioToggleLastHigh.
+        zp->edit ([] (auto& s) { s.playbackMode = sliderseq::PlaybackMode::thru; s.sequence.tracks[1].muted = false; });
+        zp->armMidiLearn (1, SliderRhythmMidiProcessor::mute);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 32, 127), 0);
+        zp->processBlock (zeroAudio, midi);
+        require (zp->getLearnTarget() == -1
+                 && zp->snapshot()->bindings[1][SliderRhythmMidiProcessor::mute].cc == 32
+                 && ! zp->snapshot()->sequence.tracks[1].muted,
+                 "V3-14d: Zero-sample ALL THRU MIDI Learn failed");
+        zp->edit ([] (auto& s) { s.playbackMode = sliderseq::PlaybackMode::gen; });
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 32, 127), 0);
+        zp->processBlock (zeroAudio, midi);
+        require (zp->snapshot()->sequence.tracks[1].muted,
+                 "V3-14d: First press after ALL THRU zero-sample TGL Learn was swallowed by stale toggle edge");
+
+        // 14e: Zero-sample bypass ignores mapped CCs and does NOT consume MIDI Learn.
+        zp->armMidiLearn (2, SliderRhythmMidiProcessor::velocity);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 33, 100), 0);
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 0), 0);
+        zp->processBlockBypassed (zeroAudio, midi);
+        require (midi.isEmpty() && zp->getLearnTarget() >= 0
+                 && zp->snapshot()->sequence.tracks[0].slot == 13,
+                 "V3-14e: Zero-sample bypass must not consume Learn or mutate mapped controls");
+        zp->cancelMidiLearn();
+
+        // 14f: Stuck-note prevention — active long-gate note muted/channel-changed in 0-sample block flushes at sample 0 of next block.
+        zp->edit ([] (auto& s) {
+            s.playbackMode = sliderseq::PlaybackMode::gen;
+            s.sequence.tracks[0].slot = 4;
+            s.sequence.tracks[0].midiChannel = 10;
+            s.sequence.tracks[0].midiNote = 36;
+            s.sequence.tracks[0].muted = false;
+            s.sequence.tracks[0].gateTicks = 288;
+        });
+        std::map<std::pair<int, int>, int> balance;
+        ph.playing = true;
+        ph.ppq = 0.0;
+        midi.clear();
+        zp->processBlock (normalAudio, midi);
+        trackMidiBalance (midi, balance);
+        require (balance[{ 10, 36 }] == 1, "V3-14f: Expected sustained generated kick (ch 10, note 36) to be active");
+
+        // Change track 0 MIDI channel via CC23 in a 0-sample block while (ch 10, note 36) is sounding!
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 23, 0), 0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        zp->processBlock (zeroAudio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0 && midi.isEmpty(),
+                 "V3-14f: Zero-sample channel-change flush allocated or leaked output");
+        require (zp->snapshot()->sequence.tracks[0].midiChannel == 1,
+                 "V3-14f: Zero-sample channel CC did not update track channel");
+
+        // Next non-empty block (stopped) must release the OLD (ch 10, note 36) cleanly at sample 0!
+        ph.playing = false;
+        midi.clear();
+        zp->processBlock (normalAudio, midi);
+        bool sawOldReleaseAtZero = false;
+        for (const auto m : midi) {
+            const auto msg = m.getMessage();
+            if (msg.isNoteOff() && msg.getChannel() == 10 && msg.getNoteNumber() == 36 && m.samplePosition == 0)
+                sawOldReleaseAtZero = true;
+        }
+        trackMidiBalance (midi, balance);
+        require (sawOldReleaseAtZero && balance[{ 10, 36 }] == 0,
+                 "V3-14f: Zero-sample channel change dropped Note Off for old sustained voice");
+    }
+
+    // 15. snapshot() pre-drain version ordering & host APVTS bump parity (prevents secondary-snapshot FIFO drain stale UI).
+    {
+        auto sp = std::make_unique<SliderRhythmMidiProcessor>();
+        sp->prepareToPlay (48000.0, 256);
+        sp->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::note] = { 41, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false };
+        });
+        const auto s0 = sp->snapshot();
+        require (s0->snapshotVersion == sp->stateVersion(),
+                 "V3-15: Quiescent snapshotVersion must match stateVersion");
+
+        // Host APVTS change synced inside snapshot() advances snapshotVersion by +1 to avoid redundant redraw.
+        if (auto* velP = dynamic_cast<juce::AudioParameterInt*> (sp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "velocity")))) {
+            velP->setValueNotifyingHost (velP->convertTo0to1 (77));
+        }
+        const auto sHost = sp->snapshot();
+        require (sHost->sequence.tracks[0].velocity == 77 && sHost->snapshotVersion == sp->stateVersion(),
+                 "V3-15: Host APVTS sync inside snapshot() must keep snapshotVersion aligned with stateVersion");
+
+        // Non-APVTS hardware op (setMidiNote) pushed after sHost: even if a second snapshot drains audioToUiFifo,
+        // stateVersion() remains strictly greater than sHost->snapshotVersion so TrackStrips never stay stale.
+        sendCC (*sp, 41, 60, 1);
+        const auto sSecondaryDrain = sp->snapshot();
+        require (sSecondaryDrain->sequence.tracks[0].midiNote == 60
+                 && ! sp->hasPendingHostOrAudioChanges()
+                 && sp->stateVersion() > sHost->snapshotVersion,
+                 "V3-15: Secondary snapshot draining non-APVTS op must leave stateVersion > prior snapshotVersion");
+    }
 }
