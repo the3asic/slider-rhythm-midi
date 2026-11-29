@@ -1,5 +1,8 @@
-name: Windows VST3 preview
+name: Windows VST3 CI
 on:
+  push:
+    branches: [ main ]
+  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -18,31 +21,30 @@ jobs:
         shell: pwsh
         run: |
           ctest --test-dir build -C Release --output-on-failure --no-tests=error
-          & "build/Release/SliderRhythmSequencerTests.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "build/Release/SliderRhythmMidiLearnTests.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package
         shell: pwsh
         run: |
-          $name = "Slider-Rhythm-MIDI-Windows-x64-preview"
+          $name = "Slider-Rhythm-MIDI-Windows-x64"
           New-Item -ItemType Directory -Path "dist/$name/licenses" -Force | Out-Null
           Copy-Item "build/SliderRhythmMidi_artefacts/Release/VST3/Slider Rhythm MIDI.vst3" "dist/$name/" -Recurse
-          Copy-Item LICENSE,packaging/INSTALL-Windows.txt "dist/$name/"
-          Copy-Item Assets/Fonts/Spleen-BSD2.txt,Assets/Fonts/Geist-OFL.txt "dist/$name/licenses/"
+          Copy-Item LICENSE,README.md,THIRD-PARTY-NOTICES.txt,packaging/INSTALL-Windows.txt "dist/$name/"
+          Copy-Item Assets/Fonts/Spleen-BSD2.txt,Assets/Fonts/Geist-OFL.txt,THIRD-PARTY-NOTICES.txt "dist/$name/licenses/"
           git rev-parse HEAD | Set-Content "dist/$name/SOURCE-COMMIT.txt"
           foreach ($req in @(
             "dist/$name/Slider Rhythm MIDI.vst3/Contents/Resources/moduleinfo.json",
             "dist/$name/Slider Rhythm MIDI.vst3/Contents/Resources/licenses/Spleen-BSD2.txt",
             "dist/$name/Slider Rhythm MIDI.vst3/Contents/Resources/licenses/Geist-OFL.txt",
+            "dist/$name/Slider Rhythm MIDI.vst3/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt",
             "dist/$name/licenses/Spleen-BSD2.txt",
-            "dist/$name/licenses/Geist-OFL.txt"
+            "dist/$name/licenses/Geist-OFL.txt",
+            "dist/$name/THIRD-PARTY-NOTICES.txt"
           )) {
             if (-not (Test-Path $req)) { throw "Missing required release artifact: $req" }
           }
           Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-vst3-preview
+          name: windows-vst3
           path: dist/*.zip
           if-no-files-found: error
