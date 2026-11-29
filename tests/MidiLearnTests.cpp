@@ -401,5 +401,274 @@ int main() {
         checkFocus (*ed);
     }
 
+    // F1: Retain deferred CC120 (All Sound Off) across zero-sample and full-buffer thru/bypass callbacks,
+    // without synthesizing CC120 for CC123 or leaking CC120 in LIVE GENERATE mode.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 512);
+        p->edit ([] (auto& s) { s.playRecordedMidi = true; });
+        juce::AudioBuffer<float> audio (0, 512);
+        juce::AudioBuffer<float> zeroAudio (0, 0);
+        juce::MidiBuffer midi;
+
+        // 1a: Thru mode with sustained key already released (holds.notes == 0) + 0-sample CC120 -> next block emits CC120 at sample 0.
+        midi.addEvent (juce::MidiMessage::noteOn (1, 60, static_cast<uint8_t> (100)), 0);
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 64, 127), 1);
+        midi.addEvent (juce::MidiMessage::noteOff (1, 60), 2);
+        p->processBlock (audio, midi);
+
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 120, 0), 0);
+        p->processBlock (zeroAudio, midi);
+        require (midi.isEmpty(), "F1: Zero-sample block must clear output");
+
+        midi.clear();
+        p->processBlock (audio, midi);
+        bool sawCc120 = false;
+        for (const auto m : midi)
+            if (m.getMessage().isControllerOfType (120) && m.getMessage().getChannel() == 1 && m.samplePosition == 0)
+                sawCc120 = true;
+        require (sawCc120, "F1: Deferred CC120 in thru zero-sample block was dropped when holds.notes was empty");
+
+        // 1b: Held key + CC120 in 0-sample block emits Note Off before CC120 (no uint16_t underflow).
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::noteOn (1, 62, static_cast<uint8_t> (100)), 0);
+        p->processBlock (audio, midi);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 120, 0), 0);
+        p->processBlock (zeroAudio, midi);
+        midi.clear();
+        p->processBlock (audio, midi);
+        int noteOffOrder = -1, cc120Order = -1, ord = 0;
+        for (const auto m : midi) {
+            if (m.getMessage().isNoteOff() && m.getMessage().getNoteNumber() == 62) noteOffOrder = ord;
+            if (m.getMessage().isControllerOfType (120)) cc120Order = ord;
+            ++ord;
+        }
+        require (noteOffOrder >= 0 && cc120Order > noteOffOrder, "F1: Expected Note Off before deferred CC120");
+
+        // 1c: Bypass zero-sample CC120 is retained and emitted at sample 0 of next bypassed block.
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (2, 120, 0), 0);
+        p->processBlockBypassed (zeroAudio, midi);
+        midi.clear();
+        p->processBlockBypassed (audio, midi);
+        bool sawBypassCc120 = false;
+        for (const auto m : midi)
+            if (m.getMessage().isControllerOfType (120) && m.getMessage().getChannel() == 2 && m.samplePosition == 0)
+                sawBypassCc120 = true;
+        require (sawBypassCc120, "F1: Deferred CC120 in bypassed zero-sample block was dropped");
+
+        // 1d: Full 32 KiB output buffer overflow defers CC120 to sample 0 of next block.
+        std::vector<uint8_t> syxA (16384, 0x11);
+        syxA.front() = 0xf0; syxA.back() = 0xf7;
+        std::vector<uint8_t> syxB (16370, 0x22);
+        syxB.front() = 0xf0; syxB.back() = 0xf7;
+        midi.clear();
+        midi.addEvent (syxA.data(), static_cast<int> (syxA.size()), 0);
+        midi.addEvent (syxB.data(), static_cast<int> (syxB.size()), 1);
+        midi.addEvent (juce::MidiMessage::controllerEvent (3, 120, 0), 2);
+        p->processBlock (audio, midi);
+        midi.clear();
+        p->processBlock (audio, midi);
+        bool sawOverflowCc120 = false;
+        for (const auto m : midi)
+            if (m.getMessage().isControllerOfType (120) && m.getMessage().getChannel() == 3 && m.samplePosition == 0)
+                sawOverflowCc120 = true;
+        require (sawOverflowCc120, "F1: Deferred CC120 after full 32 KiB buffer overflow was dropped");
+
+        // 1e: CC123 (All Notes Off) does not synthesize CC120.
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::noteOn (4, 64, static_cast<uint8_t> (100)), 0);
+        p->processBlock (audio, midi);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (4, 123, 0), 0);
+        p->processBlock (zeroAudio, midi);
+        midi.clear();
+        p->processBlock (audio, midi);
+        bool sawCc123NoteOff = false, sawSpuriousCc120 = false;
+        for (const auto m : midi) {
+            if (m.getMessage().isNoteOff() && m.getMessage().getChannel() == 4 && m.getMessage().getNoteNumber() == 64)
+                sawCc123NoteOff = true;
+            if (m.getMessage().isControllerOfType (120)) sawSpuriousCc120 = true;
+        }
+        require (sawCc123NoteOff && ! sawSpuriousCc120, "F1: CC123 must emit Note Off without synthesizing CC120");
+
+        // 1f: LIVE GENERATE mode (not thru, wasThru == false) does not leak incoming CC120 from a zero-sample block.
+        p->edit ([] (auto& s) { s.playRecordedMidi = false; });
+        midi.clear();
+        p->processBlock (audio, midi); // establish wasThru = false
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (5, 120, 0), 0);
+        p->processBlock (zeroAudio, midi);
+        midi.clear();
+        p->processBlock (audio, midi);
+        for (const auto m : midi)
+            require (! m.getMessage().isControllerOfType (120), "F1: LIVE GENERATE zero-sample block must not forward CC120");
+    }
+
+    // F2: Zero-sample processBlock preserves mapped CCs and MIDI Learn without stuck notes or heap allocations.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.bpm = 120.0;
+        ph.ppq = 0.0;
+        ph.playing = false;
+        p->setPlayHead (&ph);
+        p->prepareToPlay (48000.0, 512);
+        p->edit ([] (auto& s) {
+            s.bindings[0][SliderRhythmMidiProcessor::slot] = { 21, 1 };
+            s.bindings[0][SliderRhythmMidiProcessor::velocity] = { 22, 1 };
+            s.bindings[0][SliderRhythmMidiProcessor::channel] = { 23, 1 };
+            s.sequence.tracks[0].slot = 0;
+            s.sequence.tracks[0].velocity = 80;
+            s.sequence.tracks[0].midiChannel = 10;
+            s.sequence.tracks[0].midiNote = 36;
+        });
+
+        juce::AudioBuffer<float> zeroAudio (0, 0);
+        juce::AudioBuffer<float> audio (0, 512);
+        juce::MidiBuffer midi;
+
+        // 2a: Mapped slot CC in 0-sample block updates slot with 0 heap allocations.
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 127), 0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        p->processBlock (zeroAudio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0 && midi.isEmpty() && p->snapshot()->sequence.tracks[0].slot == 11,
+                 "F2: Zero-sample mapped CC failed or allocated");
+
+        // 2b: Armed MIDI Learn in 0-sample block binds CC and clears learnTarget.
+        p->armMidiLearn (1, SliderRhythmMidiProcessor::velocity);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 31, 90), 0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        p->processBlock (zeroAudio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0 && p->getLearnTarget() == -1
+                 && p->snapshot()->bindings[1][SliderRhythmMidiProcessor::velocity].cc == 31,
+                 "F2: Zero-sample MIDI Learn failed or allocated");
+
+        // 2c: UI edit followed by 0-sample CC on same field lets MIDI win (same UI-before-MIDI order as normal block).
+        p->edit ([] (auto& s) { s.sequence.tracks[0].velocity = 50; });
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 22, 120), 0);
+        p->processBlock (zeroAudio, midi);
+        midi.clear();
+        p->processBlock (audio, midi);
+        require (p->snapshot()->sequence.tracks[0].velocity == 120,
+                 "F2: Zero-sample CC lost to prior UI edit");
+
+        // 2d: Zero-sample bypass ignores mapped CC and does not consume MIDI Learn.
+        p->armMidiLearn (2, SliderRhythmMidiProcessor::velocity);
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 32, 100), 0);
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 21, 0), 0);
+        p->processBlockBypassed (zeroAudio, midi);
+        require (midi.isEmpty() && p->getLearnTarget() >= 0 && p->snapshot()->sequence.tracks[0].slot == 11,
+                 "F2: Zero-sample bypass must not consume Learn or apply mapped CCs");
+        p->cancelMidiLearn();
+
+        // 2e: Stuck-note prevention — active generated note whose channel changes during 0-sample block releases old (ch, note) at sample 0 of next block.
+        p->edit ([] (auto& s) {
+            s.sequence.tracks[0].slot = 3;
+            s.sequence.tracks[0].midiChannel = 10;
+            s.sequence.tracks[0].midiNote = 36;
+            s.sequence.tracks[0].muted = false;
+        });
+        std::map<std::pair<int, int>, int> balance;
+        ph.playing = true;
+        ph.ppq = 0.0;
+        midi.clear();
+        p->processBlock (audio, midi);
+        trackMidiBalance (midi, balance);
+        require (balance[{ 10, 36 }] == 1, "F2: Expected active generated note (ch 10, note 36)");
+
+        midi.clear();
+        midi.addEvent (juce::MidiMessage::controllerEvent (1, 23, 0), 0);
+        p->processBlock (zeroAudio, midi);
+        require (midi.isEmpty() && p->snapshot()->sequence.tracks[0].midiChannel == 1,
+                 "F2: Zero-sample channel CC failed");
+
+        ph.playing = false;
+        midi.clear();
+        p->processBlock (audio, midi);
+        bool sawOldNoteOffAtZero = false;
+        for (const auto m : midi)
+            if (m.getMessage().isNoteOff() && m.getMessage().getChannel() == 10 && m.getMessage().getNoteNumber() == 36 && m.samplePosition == 0)
+                sawOldNoteOffAtZero = true;
+        trackMidiBalance (midi, balance);
+        require (sawOldNoteOffAtZero && balance[{ 10, 36 }] == 0,
+                 "F2: Zero-sample channel change leaked stuck voice");
+    }
+
+    // F3: Hardware CC arriving mid-rebuildStrips() must still trigger a subsequent refresh on strip 0.
+    {
+        auto p = std::make_unique<SliderRhythmMidiProcessor>();
+        p->prepareToPlay (48000.0, 512);
+        p->edit ([] (auto& s) {
+            s.sequence.trackCount = 4;
+            s.bindings[0][SliderRhythmMidiProcessor::velocity] = { 40, 1 };
+            s.sequence.tracks[0].velocity = 100;
+        });
+        std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
+        require (ed != nullptr, "F3: Failed to create editor");
+
+        juce::Viewport* vp = nullptr;
+        juce::TextButton* addTrackBtn = nullptr;
+        juce::TextButton* learnBtn = nullptr;
+        std::function<void (juce::Component&)> findUi = [&] (juce::Component& c) {
+            if (auto* v = dynamic_cast<juce::Viewport*> (&c)) vp = v;
+            if (auto* b = dynamic_cast<juce::TextButton*> (&c)) {
+                if (b->getButtonText() == "+ TRACK") addTrackBtn = b;
+                if (b->getButtonText() == "MIDI LEARN") learnBtn = b;
+            }
+            for (auto* child : c.getChildren()) findUi (*child);
+        };
+        findUi (*ed);
+        require (vp != nullptr && vp->getViewedComponent() != nullptr && addTrackBtn != nullptr && learnBtn != nullptr,
+                 "F3: Could not locate editor Viewport/+ TRACK/MIDI LEARN controls");
+
+        auto* content = vp->getViewedComponent();
+        require (content->getNumChildComponents() >= 1, "F3: Expected initial strip 0 before rebuild");
+        content->getChildComponent (0)->setComponentID ("pre-rebuild-strip-0");
+
+        struct MidRebuildInjector final : juce::ComponentListener {
+            SliderRhythmMidiProcessor& proc;
+            bool injected = false;
+            explicit MidRebuildInjector (SliderRhythmMidiProcessor& pr) : proc (pr) {}
+            void componentChildrenChanged (juce::Component& parent) override {
+                if (! injected && parent.getNumChildComponents() == 1
+                    && parent.getChildComponent (0)->getComponentID() != "pre-rebuild-strip-0") {
+                    injected = true;
+                    sendCC (proc, 40, 89, 1);
+                }
+            }
+        } injector (*p);
+
+        content->addComponentListener (&injector);
+        addTrackBtn->onClick();
+        content->removeComponentListener (&injector);
+        require (injector.injected, "F3: Expected mid-rebuild CC injection after strip 0 construction");
+
+        // Trigger two synchronous timerCallback() ticks via learnBtn toggle (restoring non-learn state).
+        learnBtn->onClick();
+        learnBtn->onClick();
+
+        require (content->getNumChildComponents() >= 1, "F3: Missing rebuilt strip 0");
+        juce::Slider* velSlider = nullptr;
+        std::function<void (juce::Component&)> findVel = [&] (juce::Component& c) {
+            if (auto* sl = dynamic_cast<juce::Slider*> (&c))
+                if (std::abs (sl->getMinimum() - 1.0) < 1e-6 && std::abs (sl->getMaximum() - 127.0) < 1e-6)
+                    velSlider = sl;
+            for (auto* child : c.getChildren()) findVel (*child);
+        };
+        findVel (*content->getChildComponent (0));
+        require (velSlider != nullptr && std::lround (velSlider->getValue()) == 89,
+                 "F3: Strip 0 remained stale after hardware CC arrived during rebuildStrips()");
+    }
+
     std::cout << "MIDI Learn, real-time, and Note-Off checks passed\n";
 }

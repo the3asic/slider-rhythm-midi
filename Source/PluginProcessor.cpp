@@ -376,6 +376,8 @@ void SliderRhythmMidiProcessor::finishOutput (juce::MidiBuffer& host) noexcept {
         host.swapWith (readySpare->buffer);
         readySpare->needsRefill.store (true, std::memory_order_release);
     }
+    byteLimit = 0;
+    readySpare = nullptr;
     publishMidiChanges();
 }
 
@@ -387,7 +389,7 @@ void SliderRhythmMidiProcessor::queueThruFlush() noexcept {
     hasThruReleases = true;
 }
 
-void SliderRhythmMidiProcessor::queueThruRelease (const juce::MidiMessageMetadata& m) noexcept {
+void SliderRhythmMidiProcessor::queueThruRelease (const juce::MidiMessageMetadata& m, bool passthrough) noexcept {
     if (m.numBytes != 3) return;
     auto& holds = thruHolds[m.data[0] & 15];
     const auto command = m.data[0] & 0xf0;
@@ -397,6 +399,7 @@ void SliderRhythmMidiProcessor::queueThruRelease (const juce::MidiMessageMetadat
         if (holds.pendingOffs[key] < holds.notes[key]) ++holds.pendingOffs[key];
     } else if (command == 0xb0) {
         if (key == 120 || key == 123) holds.pendingOffs = holds.notes;
+        if (key == 120 && passthrough) holds.pendingSoundOff = true;
         if (key == 121) holds.pendingPedalUps = holds.pedals;
         for (size_t i = 0; i < pedalCCs.size(); ++i)
             if (key == pedalCCs[i] && value < 64) holds.pendingPedalUps[i] = holds.pedals[i];
@@ -418,6 +421,11 @@ void SliderRhythmMidiProcessor::drainThruReleases (int sample) noexcept {
                 --holds.notes[i];
             }
         }
+        if (holds.pendingSoundOff) {
+            if (! canAppend (3)) return;
+            outputMidi.addEvent (juce::MidiMessage::controllerEvent (static_cast<int> (c + 1), 120, 0), sample);
+            holds.pendingSoundOff = false;
+        }
         for (size_t i = 0; i < pedalCCs.size(); ++i) {
             if (holds.pendingPedalUps[i]) {
                 if (! canAppend (3)) return;
@@ -431,7 +439,7 @@ void SliderRhythmMidiProcessor::drainThruReleases (int sample) noexcept {
 
 void SliderRhythmMidiProcessor::forwardMidi (const juce::MidiMessageMetadata& m, int samples) noexcept {
     if (! canAppend (m.numBytes)) {
-        queueThruRelease (m);
+        queueThruRelease (m, true);
         return;
     }
     if (m.numBytes == 3) {
@@ -459,7 +467,17 @@ void SliderRhythmMidiProcessor::renderBlock (juce::AudioBuffer<Sample>& audio, j
     audio.clear();
     const int numSamples = audio.getNumSamples();
     if (numSamples == 0) {
-        for (const auto m : midi) queueThruRelease (m);
+        // Keep byteLimit == 0 so releaseNote() preserves active voices for sample 0 of the next non-empty block.
+        byteLimit = 0;
+        readySpare = nullptr;
+        syncFromUi (outputMidi);
+        const bool passthrough = wasThru || audioState.sequence.playRecordedMidi;
+        for (const auto m : midi) {
+            if (m.numBytes == 3 && (m.data[0] & 0xf0u) == 0xb0u)
+                applyIncomingCC (m.data[1] & 127, 1 + (m.data[0] & 15), m.data[2] & 127, 0, outputMidi);
+            queueThruRelease (m, passthrough);
+        }
+        publishMidiChanges();
         midi.clear();
         return;
     }
@@ -543,7 +561,9 @@ void SliderRhythmMidiProcessor::renderBypassed (juce::AudioBuffer<Sample>& audio
     audio.clear();
     const int samples = audio.getNumSamples();
     if (samples == 0) {
-        for (const auto m : midi) queueThruRelease (m);
+        byteLimit = 0;
+        readySpare = nullptr;
+        for (const auto m : midi) queueThruRelease (m, true);
         midi.clear();
         return;
     }

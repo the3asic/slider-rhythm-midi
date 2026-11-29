@@ -521,6 +521,8 @@ SliderRhythmMidiEditor::~SliderRhythmMidiEditor() {
 }
 
 void SliderRhythmMidiEditor::rebuildStrips() {
+    // Capture state version before any strip reads a snapshot so concurrent hardware CC updates trigger a refresh.
+    const uint64_t versionBeforeBuild = processor.stateVersion();
     stripContent.removeAllChildren();strips.clear();
     const bool firstLayout = shownTrackCount == 0;
     shownTrackCount=processor.snapshot()->sequence.trackCount;
@@ -550,7 +552,7 @@ void SliderRhythmMidiEditor::rebuildStrips() {
     const int height = firstLayout ? trackHeight + windowChromeHeight : getHeight();
     setSize (width, height);
     resized();
-    lastSeenVersion = processor.stateVersion();
+    lastSeenVersion = versionBeforeBuild;
 }
 
 void SliderRhythmMidiEditor::timerCallback() {

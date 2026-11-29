@@ -123,7 +123,7 @@ private:
     void forwardMidi (const juce::MidiMessageMetadata&, int numSamples) noexcept;
     void drainThruReleases (int sample) noexcept;
     void queueThruFlush() noexcept;
-    void queueThruRelease (const juce::MidiMessageMetadata&) noexcept;
+    void queueThruRelease (const juce::MidiMessageMetadata&, bool passthrough) noexcept;
 
     template<typename Sample> void renderBlock (juce::AudioBuffer<Sample>&, juce::MidiBuffer&);
     template<typename Sample> void renderBypassed (juce::AudioBuffer<Sample>&, juce::MidiBuffer&);
@@ -160,6 +160,7 @@ private:
     struct ChannelHolds {
         std::array<uint16_t, 128> notes {}, pendingOffs {};
         std::array<bool, 2> pedals {}, pendingPedalUps {};
+        bool pendingSoundOff = false;
     };
     std::array<ChannelHolds, 16> thruHolds {};
     bool hasThruReleases = false, wasThru = false;
