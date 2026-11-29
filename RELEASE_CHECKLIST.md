@@ -5,7 +5,7 @@
 - [x] `SliderRhythmSequencerTests` and `SliderRhythmMidiLearnTests` pass 100% (including v1.0 145-parameter freeze contract, RT zero-allocation, concurrency, MIDI lifecycle, persistence, and UI/Undo checks).
 - [x] AddressSanitizer + UndefinedBehaviorSanitizer (`ASan`/`UBSan`) and ThreadSanitizer (`TSan`) pass with 0 findings.
 - [x] Steinberg VST3 `validator` passes 47/47 on built `.vst3` bundle, and `auval -v aumi SlrM Slrh` passes on built `.component` bundle.
-- [x] `codesign --verify --deep --strict` passes on macOS `.component` and `.vst3` bundles, with `LICENSE`, `THIRD-PARTY-NOTICES.txt`, `Geist-OFL.txt`, and `Spleen-BSD2.txt` packaged.
+- [x] `codesign --verify --deep --strict` passes on macOS `.component` and `.vst3` bundles, with `THIRD-PARTY-NOTICES.txt`, `Geist-OFL.txt`, and `Spleen-BSD2.txt` embedded in `Contents/Resources/licenses/` (and `LICENSE` packaged at the repository root and Windows ZIP root).
 - [x] Visual UI contrast, Retina 2×, compact `860×540` 4-track layout, `1122×804` 5-track flat layout, `SLOT MAP` / `NOTE` / `EDIT MACRO` popovers, and 0 px resize-grip overlap verified via headless render harness.
 - [x] Document v1.0 parameter freeze baseline and upstream migration path in `docs/UPSTREAM_COMPATIBILITY_MIGRATION.md`.
 
