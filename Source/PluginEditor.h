@@ -21,6 +21,7 @@ private:
     juce::TextButton addTrack { "+ TRACK" }, removeTrack { "- TRACK" }, learn { "MIDI LEARN" }, playbackMode { "LIVE GENERATE" };
     juce::Label status;
     juce::ComboBox drumMap;
+    juce::Slider swing;
     juce::Component stripContent;
     juce::Viewport viewport;
     std::vector<std::unique_ptr<TrackStrip>> strips;

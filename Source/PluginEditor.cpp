@@ -1,5 +1,6 @@
 #include "PluginEditor.h"
-#include "DrumMaps.h"
+#include "MappingPresets.h"
+#include "MidiExporter.h"
 #include "PatternPresets.h"
 
 namespace {
@@ -15,9 +16,6 @@ constexpr int maxWindowWidth = 2560;
 
 const std::array<double, 5> rates { 1.0 / 3.0, .5, 1.0, 2.0, 3.0 };
 const std::array<const char*, 5> rateLabels { "1/3", "1/2", "1x", "2x", "3x" };
-const std::array<const char*, SliderRhythmMidiProcessor::controlCount> controlNames {
-    "Pattern fader", "DIV", "Velocity", "Shuffle/Swing", "MOD amount", "Mute", "MOD type",
-    "MIDI note", "MIDI channel", "Pattern length", "Step grid" };
 class DrumMachineLookAndFeel : public juce::LookAndFeel_V4 {
 public:
     DrumMachineLookAndFeel() : juce::LookAndFeel_V4 (getLightColourScheme()) {
@@ -81,7 +79,7 @@ class PatternFaderLookAndFeel final : public DrumMachineLookAndFeel {
 public:
     void drawLinearSlider (juce::Graphics& g, int x, int y, int width, int height,
                            float sliderPos, float, float, const juce::Slider::SliderStyle,
-                           juce::Slider&) override {
+                           juce::Slider& slider) override {
         const auto left = static_cast<float> (x);
         const auto top = static_cast<float> (y);
         const auto centre = left + width * .5f;
@@ -94,11 +92,15 @@ public:
         g.drawRoundedRectangle (centre - 5.5f, top, 11.0f, static_cast<float> (height), 4.0f, 1.0f);
 
         g.setFont (juce::Font (juce::FontOptions (10.0f, juce::Font::bold)));
-        for (int mark = 0; mark < 12; ++mark) {
-            const auto markY = travelTop + (travelBottom - travelTop) * mark / 11.0f;
-            const bool fill = mark < 3;
-            g.setColour (fill ? legendOrange : ink);
-            g.drawText (juce::String (12 - mark), x + 1, static_cast<int> (markY - 7), 18, 14, juce::Justification::centredRight);
+        const int first = static_cast<int> (slider.getMinimum());
+        const int last = slider.isEnabled() ? static_cast<int> (slider.getMaximum()) : first;
+        for (int value = first; value <= last; ++value) {
+            const float fraction = static_cast<float> (slider.valueToProportionOfLength (value));
+            const float markY = travelBottom - (travelBottom - travelTop) * fraction;
+            const bool topZone = value == last && static_cast<bool> (slider.getProperties()["topZone"]);
+            g.setColour (value >= 10 || topZone ? legendOrange : border);
+            g.drawText (topZone ? "T" : juce::String (value), x + 1, static_cast<int> (markY - 7),
+                        18, 14, juce::Justification::centredRight);
             g.drawHorizontalLine (static_cast<int> (std::round (markY)), centre - 20.0f, centre - 10.0f);
             g.drawHorizontalLine (static_cast<int> (std::round (markY)), centre + 10.0f, centre + 20.0f);
         }
@@ -219,7 +221,7 @@ public:
 
     TrackStrip (SliderRhythmMidiProcessor& owner, int number, std::shared_ptr<LookAndFeelResources> styles)
         : processor (owner), index (number), lookAndFeel (std::move (styles)) {
-        label (title, "", *this); label (velocityCaption, "VELOCITY", *this); label (grooveCaption, "SHUFFLE / SWING", *this);
+        label (title, "", *this); label (velocityCaption, "VELOCITY", *this); label (grooveCaption, "TRACK SWING %", *this);
         label (noteCaption, "MIDI NOTE", *this); label (channelCaption, "CH", *this);
         label (lengthCaption, "LENGTH", *this); label (modCaption, "MOD AMT", *this);
         rotary (velocity, 1, 127, 100, *this); rotary (groove, 0, 100, 50, *this);
@@ -241,7 +243,7 @@ public:
         slot.setSliderStyle (juce::Slider::LinearVertical);
         slot.setLookAndFeel (&lookAndFeel->patternFader);
         slot.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 44, 18);
-        slot.setRange (1, 12, 1);slot.setColour (juce::Slider::thumbColourId, orange);
+        slot.setRange (0, 13, 1);slot.setColour (juce::Slider::thumbColourId, orange);
         addAndMakeVisible (slot);
         for (int i = 0; i < 5; ++i) {
             rateButtons[static_cast<size_t> (i)].setButtonText (rateLabels[static_cast<size_t> (i)]);
@@ -249,24 +251,82 @@ public:
             rateButtons[static_cast<size_t> (i)].interceptLearn = [this] { return intercept (SliderRhythmMidiProcessor::rate); };
             addAndMakeVisible (rateButtons[static_cast<size_t> (i)]);
             rateButtons[static_cast<size_t> (i)].onClick = [this, i] {
-                processor.edit ([this, i] (auto& s) { s.sequence.tracks[static_cast<size_t> (index)].rate = rates[static_cast<size_t> (i)]; });
+                processor.setHostParamValue (index, "rate", static_cast<float> (i));
                 refresh();
             };
         }
         addAndMakeVisible (mod);addAndMakeVisible (muteSolo);addAndMakeVisible (patternName);addAndMakeVisible (grid);
-        mod.onClick = [this] { processor.edit ([this] (auto& s) { auto& t=s.sequence.tracks[static_cast<size_t> (index)];t.modMode=(t.modMode+1)%3; });refresh(); };
-        muteSolo.shortPress = [this] { processor.edit ([this] (auto& s) { auto& t=s.sequence.tracks[static_cast<size_t> (index)];if(t.solo)t.solo=false;else t.muted=!t.muted; });refresh(); };
-        muteSolo.longPress = [this] { processor.edit ([this] (auto& s) { for(auto& t:s.sequence.tracks)t.solo=false;auto& t=s.sequence.tracks[static_cast<size_t> (index)];t.solo=true;t.muted=false; });refresh(); };
+        mod.onClick = [this] {
+            const auto current = processor.snapshot();
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::setModShape;
+            op.track = index;
+            op.arg0 = (static_cast<int> (current->sequence.tracks[static_cast<size_t> (index)].modShape) + 1)
+                      % static_cast<int> (sliderseq::ModShape::count);
+            processor.applyUiOp (op);
+            refresh();
+        };
+        muteSolo.shortPress = [this] {
+            const auto current = processor.snapshot();
+            const auto& t = current->sequence.tracks[static_cast<size_t> (index)];
+            if (t.solo) processor.setHostParamValue (index, "solo", 0.0f);
+            else processor.setHostParamValue (index, "mute", t.muted ? 0.0f : 1.0f);
+            refresh();
+        };
+        muteSolo.longPress = [this] {
+            processor.soloTrackExclusive (index);
+            refresh();
+        };
         for (const auto gridSize : { 16, 12, 32, 48, 64 }) grid.addItem (juce::String (gridSize), gridSize);
 
-        slot.onValueChange = [this] { processor.edit ([this] (auto& s) { s.sequence.tracks[static_cast<size_t> (index)].slot=static_cast<int> (slot.getValue())-1; });refresh(); };
-        velocity.onValueChange = [this] { setTrack ([this] (auto& t) { t.velocity=static_cast<int> (velocity.getValue()); }); };
-        groove.onValueChange = [this] { setTrack ([this] (auto& t) { t.groove=static_cast<int> (groove.getValue()); }); };
-        note.onValueChange = [this] { setTrack ([this] (auto& t) { t.midiNote=static_cast<int> (note.getValue()); }); };
-        channel.onValueChange = [this] { setTrack ([this] (auto& t) { t.midiChannel=static_cast<int> (channel.getValue()); }); };
-        modAmount.onValueChange = [this] { setTrack ([this] (auto& t) { t.modAmount=static_cast<int> (modAmount.getValue()); }); };
-        length.onValueChange = [this] { setTrack ([this] (auto& t) { auto& pattern = t.patterns[static_cast<size_t> (t.slot)]; pattern.length = std::min (pattern.grid, static_cast<int> (length.getValue())); }); };
-        grid.onChange = [this] { setTrack ([this] (auto& t) { t.patterns[static_cast<size_t> (t.slot)].resize (grid.getSelectedId()); });refresh(); };
+        slot.onValueChange = [this] {
+            processor.setHostParamValue (index, "slot", static_cast<float> (slot.getValue()));
+            refresh();
+        };
+        velocity.onValueChange = [this] {
+            processor.setHostParamValue (index, "velocity", static_cast<float> (velocity.getValue()));
+        };
+        groove.onValueChange = [this] {
+            processor.setHostParamValue (index, "groove", static_cast<float> (groove.getValue()));
+        };
+        note.onValueChange = [this] {
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::setMidiNote;
+            op.track = index;
+            op.arg0 = static_cast<int> (note.getValue());
+            processor.applyUiOp (op);
+        };
+        channel.onValueChange = [this] {
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::setMidiChannel;
+            op.track = index;
+            op.arg0 = static_cast<int> (channel.getValue());
+            processor.applyUiOp (op);
+        };
+        modAmount.onValueChange = [this] {
+            processor.setHostParamValue (index, "mod_amt", static_cast<float> (modAmount.getValue()));
+        };
+        length.onValueChange = [this] {
+            const auto current = processor.snapshot();
+            const auto& t = current->sequence.tracks[static_cast<size_t> (index)];
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::setPatternLength;
+            op.track = index;
+            op.slotIndex = sliderseq::resolveEditingPatternIndex (t);
+            op.arg0 = static_cast<int> (length.getValue());
+            processor.applyUiOp (op);
+        };
+        grid.onChange = [this] {
+            const auto current = processor.snapshot();
+            const auto& t = current->sequence.tracks[static_cast<size_t> (index)];
+            SliderRhythmMidiProcessor::StateOp op;
+            op.kind = SliderRhythmMidiProcessor::OpKind::resizePattern;
+            op.track = index;
+            op.slotIndex = sliderseq::resolveEditingPatternIndex (t);
+            op.arg0 = grid.getSelectedId();
+            processor.applyUiOp (op);
+            refresh();
+        };
         patternName.onClick = [this] { showPatternMenu(); };
         patternName.setTooltip ("Load a beat or save this slot as a preset");
         for (int i=0;i<64;++i) {
@@ -274,7 +334,16 @@ public:
             auto& button = *steps[static_cast<size_t> (i)];
             button.setClickingTogglesState (false);
             button.onClick = [this,i] {
-                setTrack ([i] (auto& t) { auto& bit=t.patterns[static_cast<size_t> (t.slot)].steps[static_cast<size_t> (i)];bit=!bit; });
+                const auto current = processor.snapshot();
+                const auto& t = current->sequence.tracks[static_cast<size_t> (index)];
+                const bool bit = t.patterns[static_cast<size_t> (sliderseq::resolveEditingPatternIndex (t))].steps[static_cast<size_t> (i)];
+                SliderRhythmMidiProcessor::StateOp op;
+                op.kind = SliderRhythmMidiProcessor::OpKind::setStep;
+                op.track = index;
+                op.slotIndex = sliderseq::resolveEditingPatternIndex (t);
+                op.arg0 = i;
+                op.barg = ! bit;
+                processor.applyUiOp (op);
                 refresh();
             };
             addAndMakeVisible (button);
@@ -293,7 +362,8 @@ public:
     void refresh() {
         const auto state = processor.snapshot();
         const auto& track = state->sequence.tracks[static_cast<size_t> (index)];
-        const auto& pattern = track.patterns[static_cast<size_t> (track.slot)];
+        const int editingIndex = sliderseq::resolveEditingPatternIndex (track);
+        const auto& pattern = track.patterns[static_cast<size_t> (editingIndex)];
         title.setText (juce::String (track.name) + " / " + juce::String (index+1), juce::dontSendNotification);
         velocity.setValue (track.velocity, juce::dontSendNotification);groove.setValue (track.groove, juce::dontSendNotification);
         note.setValue (track.midiNote, juce::dontSendNotification);channel.setValue (track.midiChannel, juce::dontSendNotification);
@@ -301,10 +371,16 @@ public:
         length.setRange (1, std::max (2, pattern.grid), 1);
         length.setEnabled (pattern.grid > 1);
         length.setValue (pattern.length, juce::dontSendNotification);
-        slot.setValue (track.slot+1, juce::dontSendNotification);grid.setSelectedId (pattern.grid, juce::dontSendNotification);
-        patternName.setButtonText (juce::String (track.slot + 1) + "  " + juce::String (pattern.name) + "  ▾");
+        const int first = sliderseq::trackMinSlot (track.bottomMode);
+        const int last = sliderseq::trackMaxSlot (track.activeZones, track.topMode);
+        slot.setEnabled (first < last);
+        slot.getProperties().set ("topZone", track.topMode != sliderseq::EndZoneMode::off);
+        slot.setRange (first, std::max (first + 1, last), 1);
+        slot.setValue (track.slot, juce::dontSendNotification);
+        grid.setSelectedId (pattern.grid, juce::dontSendNotification);
+        patternName.setButtonText (juce::String (editingIndex + 1) + "  " + juce::String (pattern.name) + "  ▾");
         for (int i=0;i<5;++i) rateButtons[static_cast<size_t> (i)].setColour (juce::TextButton::buttonColourId, std::abs(track.rate-rates[static_cast<size_t> (i)])<1e-6 ? orange : key);
-        mod.setButtonText ("MOD: " + juce::String (track.modMode==2?"RANDOM":(index<2?(track.modMode==0?"RAMP UP":"RAMP DOWN"):(track.modMode==0?"8TH":"16TH"))));
+        mod.setButtonText ("MOD: " + juce::String (sliderseq::modShapeLabel (track.modShape)));
         muteSolo.setButtonText (track.solo ? "SOLO" : track.muted ? "MUTE" : "M / S");
         muteSolo.setColour (juce::TextButton::buttonColourId, track.solo ? soloAmber : track.muted ? muteRed : key);
         for (int i=0;i<64;++i) {
@@ -363,18 +439,20 @@ private:
     void showPatternMenu() {
         const auto state = processor.snapshot();
         const auto& track = state->sequence.tracks[static_cast<size_t> (index)];
-        const int targetSlot = track.slot;
+        const int targetSlot = sliderseq::resolveEditingPatternIndex (track);
         auto current = track.patterns[static_cast<size_t> (targetSlot)];
         const auto destination = patternpresets::trackFolder (juce::String (track.name), index);
 
         juce::PopupMenu menu;
         menu.addItem (1, "Save Current Beat As...");
+        menu.addItem (2, "Export This Track as MIDI...");
+        menu.addItem (3, "Export All Audible Tracks as MIDI...");
         menu.addSeparator();
 
         std::vector<sliderseq::Pattern> choices;
         const auto addChoice = [&choices] (juce::PopupMenu& section, const sliderseq::Pattern& beat) {
             choices.push_back (beat);
-            section.addItem (static_cast<int> (choices.size()) + 1, juce::String (beat.name));
+            section.addItem (static_cast<int> (choices.size()) + 3, juce::String (beat.name));
         };
 
         juce::PopupMenu factory;
@@ -415,9 +493,31 @@ private:
                 return;
             if (result == 1)
                 safe->saveBeatAs (targetSlot, current, destination);
+            else if (result == 2 || result == 3)
+                safe->exportMidi (result == 2 ? safe->index : -1);
             else
-                safe->loadBeat (targetSlot, choices[static_cast<size_t> (result - 2)]);
+                safe->loadBeat (targetSlot, choices[static_cast<size_t> (result - 4)]);
         });
+    }
+
+    void exportMidi (int trackIndex) {
+        const auto snapshot = processor.snapshot();
+        const auto bpm = processor.getLastKnownBpm();
+        const auto numerator = processor.getLastTimeSigNumerator();
+        const auto denominator = processor.getLastTimeSigDenominator();
+        const auto start = processor.hasValidLoopRange() ? processor.getLastLoopStartTick() : 0.0;
+        const auto name = trackIndex < 0 ? juce::String ("Kit") : "Track " + juce::String (trackIndex + 1);
+        const auto file = juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile (name + ".mid");
+        exportChooser = std::make_unique<juce::FileChooser> ("Export four bars of MIDI", file, "*.mid", true, false, this);
+        exportChooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                    | juce::FileBrowserComponent::warnAboutOverwriting,
+            [snapshot, bpm, numerator, denominator, start, trackIndex] (const juce::FileChooser& chooser) {
+                const auto path = chooser.getResult();
+                if (path != juce::File {} && ! midiexporter::writeMidiFile (snapshot->sequence, path, 4, bpm,
+                                                                           numerator, denominator, start, trackIndex))
+                    juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon,
+                        "Could not export MIDI", "Check write access to the selected file.");
+            });
     }
 
     void loadBeat (int targetSlot, const sliderseq::Pattern& beat) {
@@ -461,6 +561,7 @@ private:
     int index;
     std::shared_ptr<LookAndFeelResources> lookAndFeel;
     juce::Component::SafePointer<juce::AlertWindow> activeSaveDialog;
+    std::unique_ptr<juce::FileChooser> exportChooser;
     juce::Label title,velocityCaption,grooveCaption,noteCaption,channelCaption,lengthCaption,modCaption;
     LearnableSlider velocity,groove,slot,note,channel,modAmount,length;
     std::array<LearnableButton,5> rateButtons;
@@ -476,23 +577,38 @@ SliderRhythmMidiEditor::SliderRhythmMidiEditor (SliderRhythmMidiProcessor& owner
     setLookAndFeel (&lookAndFeel->main);
     addAndMakeVisible (addTrack);addAndMakeVisible (removeTrack);addAndMakeVisible (learn);addAndMakeVisible (playbackMode);
     addAndMakeVisible (status);
-    drumMap.addItem ("MAP: GM (Logic / Groove Agent / AD2 GM)", 1);
-    drumMap.addItem ("MAP: 12 chromatic pads (editable)", 2);
-    drumMap.addItem ("MAP: XLN Addictive Drums 2 Standard", 3);
-    drumMap.addItem ("MAP: XLN XO 8 slots", 4);
+    swing.setSliderStyle (juce::Slider::LinearHorizontal);
+    swing.setTextBoxStyle (juce::Slider::TextBoxRight, false, 42, 18);
+    swing.setRange (-100, 100, 1);
+    swing.setTooltip ("Global Swing");
+    swing.onValueChange = [this] { processor.setGlobalSwingValue (static_cast<int> (swing.getValue())); };
+    addAndMakeVisible (swing);
+    const auto presets = mappingpresets::factoryPresets();
+    for (size_t i = 0; i < presets.size(); ++i)
+        drumMap.addItem (juce::String (presets[i].name), static_cast<int> (i + 1));
     drumMap.setTextWhenNothingSelected ("LOAD MIDI MAP...");
     addAndMakeVisible (drumMap);
-    drumMap.onChange = [this] {
-        const int selected = drumMap.getSelectedId();
-        if (selected == 0) return;
-        processor.edit ([selected] (auto& s) {
-            drummaps::apply (s.sequence, static_cast<drummaps::Preset> (selected - 1));
-        });
+    drumMap.onChange = [this, presets] {
+        const int selected = drumMap.getSelectedId() - 1;
+        if (! juce::isPositiveAndBelow (selected, static_cast<int> (presets.size()))) return;
+        processor.loadMappingPreset (presets[static_cast<size_t> (selected)]);
         rebuildStrips();
     };
     addAndMakeVisible (viewport);viewport.setScrollBarsShown (true, true);viewport.setViewedComponent (&stripContent, false);
-    addTrack.onClick = [this] { processor.edit ([] (auto& s) { s.sequence.trackCount=std::min (sliderseq::maxTracks,s.sequence.trackCount+1); });timerCallback(); };
-    removeTrack.onClick = [this] { processor.edit ([] (auto& s) { s.sequence.trackCount=std::max (1,s.sequence.trackCount-1); });timerCallback(); };
+    addTrack.onClick = [this] {
+        SliderRhythmMidiProcessor::StateOp op;
+        op.kind = SliderRhythmMidiProcessor::OpKind::setTrackCount;
+        op.arg0 = std::min (sliderseq::maxTracks, processor.snapshot()->sequence.trackCount + 1);
+        processor.applyUiOp (op);
+        timerCallback();
+    };
+    removeTrack.onClick = [this] {
+        SliderRhythmMidiProcessor::StateOp op;
+        op.kind = SliderRhythmMidiProcessor::OpKind::setTrackCount;
+        op.arg0 = std::max (1, processor.snapshot()->sequence.trackCount - 1);
+        processor.applyUiOp (op);
+        timerCallback();
+    };
     learn.onClick = [this] {
         if (choosingLearnTarget || processor.getLearnTarget() >= 0) {
             choosingLearnTarget = false;
@@ -503,13 +619,17 @@ SliderRhythmMidiEditor::SliderRhythmMidiEditor (SliderRhythmMidiProcessor& owner
         timerCallback();
     };
     playbackMode.onClick = [this] {
-        processor.edit ([] (auto& s) { s.playRecordedMidi = ! s.playRecordedMidi; });
+        SliderRhythmMidiProcessor::StateOp op;
+        op.kind = SliderRhythmMidiProcessor::OpKind::setPlaybackMode;
+        op.arg0 = static_cast<int> (processor.snapshot()->playbackMode == sliderseq::PlaybackMode::thru
+                                    ? sliderseq::PlaybackMode::gen : sliderseq::PlaybackMode::thru);
+        processor.applyUiOp (op);
         timerCallback();
     };
     setResizable (true, true);
     setResizeLimits (minWindowWidth, 420, maxWindowWidth, 1000);
     rebuildStrips();
-    startTimerHz (8);
+    startTimerHz (30);
 }
 
 SliderRhythmMidiEditor::~SliderRhythmMidiEditor() {
@@ -557,17 +677,21 @@ void SliderRhythmMidiEditor::rebuildStrips() {
 
 void SliderRhythmMidiEditor::timerCallback() {
     const uint64_t currentVersion = processor.stateVersion();
-    const bool stateChanged = currentVersion != lastSeenVersion;
+    const bool stateChanged = currentVersion != lastSeenVersion || processor.hasPendingHostOrAudioChanges();
+    if (stateChanged)
+        processor.syncAudioCcToApvts();
     const auto state = processor.snapshot();
     if (shownTrackCount != state->sequence.trackCount) {
         rebuildStrips();
     } else if (stateChanged) {
         for (auto& strip : strips) strip->refresh();
-        lastSeenVersion = currentVersion;
+        lastSeenVersion = state->snapshotVersion;
     }
+    swing.setValue (state->sequence.globalSwing, juce::dontSendNotification);
     const int armedTarget = processor.getLearnTarget();
     const bool armed = armedTarget >= 0;
-    const juce::String learnedControl = armed ? controlNames[static_cast<size_t> (armedTarget % SliderRhythmMidiProcessor::controlCount)] : "";
+    const juce::String learnedControl = armed ? SliderRhythmMidiProcessor::controlDisplayName (
+        static_cast<SliderRhythmMidiProcessor::Control> (armedTarget % SliderRhythmMidiProcessor::controlCount)) : "";
     const juce::String transport = processor.isHostRecording() ? "HOST RECORDING" : processor.isHostPlaying() ? "HOST PLAYING" : processor.hasHostPosition() ? "HOST STOPPED" : "Waiting for host transport";
     status.setText (choosingLearnTarget ? "Click a control on any track" : armed ? "Track " + juce::String (armedTarget / SliderRhythmMidiProcessor::controlCount + 1) + " / " + learnedControl + ": move a MIDI CC" : state->playRecordedMidi ? "PLAY RECORDED MIDI" : transport + " | OUT " + juce::String (processor.generatedNoteCount()), juce::dontSendNotification);
     learn.setButtonText (choosingLearnTarget || armed ? "CANCEL LEARN" : "MIDI LEARN");
@@ -583,10 +707,12 @@ void SliderRhythmMidiEditor::paint (juce::Graphics& g) {
     g.setColour (ink);g.setFont (juce::FontOptions (24.0f,juce::Font::bold));
     g.drawText ("SLIDER RHYTHM MIDI",18,8,350,36,juce::Justification::centredLeft);
     g.setFont (juce::FontOptions (12.0f));
-    g.drawText ("AU MIDI FX / Logic  |  VST3 MIDI OUT / Live",20,43,350,22,juce::Justification::centredLeft);
+    g.drawText ("AU MIDI FX  |  VST3 MIDI Out",20,43,166,22,juce::Justification::centredLeft);
+    g.drawText ("SWING", 190, 43, 48, 22, juce::Justification::centredRight);
 }
 
 void SliderRhythmMidiEditor::resized() {
+    swing.setBounds (238, 45, 130, 21);
     addTrack.setBounds (380, 14, 95, 28);
     removeTrack.setBounds (480, 14, 95, 28);
     learn.setBounds (590, 14, 165, 28);
