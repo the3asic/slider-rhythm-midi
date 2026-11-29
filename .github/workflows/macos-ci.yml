@@ -26,7 +26,9 @@ jobs:
           codesign --verify --deep --strict "$AU"
           codesign --verify --deep --strict "$VST3"
           for bundle in "$AU" "$VST3"; do
-            test -f "$bundle/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt"
+            for req in Geist-OFL.txt Spleen-BSD2.txt THIRD-PARTY-NOTICES.txt; do
+              test -f "$bundle/Contents/Resources/licenses/$req"
+            done
           done
           test -f "$VST3/Contents/Resources/moduleinfo.json"
       - name: Validate AU via auval
