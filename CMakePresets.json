@@ -1,0 +1,37 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "upstream",
+      "displayName": "Slider Rhythm MIDI (Release)",
+      "description": "Default build matching standard product name, bundle ID, and AU/VST3 codes",
+      "binaryDir": "${sourceDir}/build/upstream",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "SLIDER_BUILD_MIDI_LEARN_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "upstream",
+      "configurePreset": "upstream",
+      "configuration": "Release"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "upstream",
+      "configurePreset": "upstream",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 .DS_Store
 build/
 cmake-build-*/
+dist/
+/artifacts/
 *.component/
 *.vst3/
 *.app/

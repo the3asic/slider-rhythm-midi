@@ -1,0 +1,11 @@
+Third-Party Software Notices — Slider Rhythm MIDI
+
+1. JUCE 9.0.2
+   Copyright (c) Raw Material Software Limited
+   License: GNU Affero General Public License v3.0 (AGPL-3.0-only) / Commercial
+   Source: https://github.com/juce-framework/JUCE (commit 72782788ce18c2d4d760b28e0921d6ffc6431102)
+   See LICENSE in the repository root for the full AGPL-3.0-only text.
+
+2. Steinberg VST3 Plug-In SDK (embedded via JUCE VST3 wrapper)
+   VST is a trademark of Steinberg Media Technologies GmbH, registered in Europe and other countries.
+   VST3 SDK headers are distributed under the MIT License (via JUCE 9.x).
