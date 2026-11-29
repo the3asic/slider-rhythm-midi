@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased (v1.0 Release Candidate Hardening)
+
+### Audio Engine, Concurrency & Real-Time Safety
+- Guard against oversized SysEx packets (`> 16384` bytes) to prevent JUCE 9.0.2 `uint16` iterator wrap hangs in `processBlock` and `processBlockBypassed`.
+- Replace unbounded single-slot audio overflow recovery with a per-slot `AudioRecoveryOverlay` (preserving multi-slot CC edits and `LEN`-before-`GRID` edits even after 512+ closed-editor hardware CCs) and a wait-free APVTS seqlock + plugin writeback tracking to eliminate torn preset reads and stale CC rebounds.
+- Eliminate real-time heap allocations across consecutive empty host `MidiBuffer`s using a 32-slot ping-pong spare buffer pool refilled off-RT by a processor-owned 30 Hz timer, and compact VST3 output with CC64/66 release deduplication, `pendingCriticalReleases` next-block retry queue, and dropped Tier-2 voice ledger reconciliation.
+- Fix sequencer timing edge cases: per-track `committedOnsets` deduplication across rate-down and swing increases, `HUMAN 100%` beat-1 preservation inside arbitrary loops (such as 3/4 `[864, 1728)`), `Macro -> LOOP` parity with manual `loopStepsOverride`, buffer-size-invariant same-sample `SEQ+IN` passthrough, `suppressedThruReleases` FIFO for stale key releases across `TOP:THRU -> 0:MUTE -> TOP:THRU`, zero-sample block Note Off/pedal capture, and 14-step fader CC hysteresis.
+- Fix XLN Addictive Drums 2 Standard mapping (`SIDESTICK` MIDI note `42`, `FLEXI 1` MIDI note `47`).
+
+### Persistence, Presets & Host Integration
+- Freeze the 145-parameter v1.0 AU/VST3 automation baseline and document migration rationale in `docs/UPSTREAM_COMPATIBILITY_MIGRATION.md`.
+- Enforce atomic file writes (`SafeFileIO.h`), locale-independent C-locale float parsing (fixing `de_DE.UTF-8` comma-decimal failures), `NaN`/`Inf` rejection across XML/presets, strict transactional `setStateInformation` validation, `version > 5` unknown XML attribute/child preservation, `MappingPresets` cross-instance disk conflict checks, and `updateHostDisplay(nonParameterStateChanged)` dirty notifications.
+
+### UI & Performance Workflow
+- Redesign the interface into a flat multi-track studio layout (`ThemePalette.h` / `StudioTheme.h` Dark & Light themes) with zero drawers and zero keyboard focus capture so DAW Spacebar transport always passes through; fits 4 tracks at `860×540` and 5 tracks at `1122×804` with Dock-safe window sizing (`75% / 85% / 100% / 125%`).
+- Add direct-click `NOTE` (4×4 Drum Pad / 2-octave Keyboard picker, vertical drag to sweep, right-click to type) and `CH` (Channel 1–16 menu), fader-ordered `SLOT MAP` editor (with live audition, beat quick-step, reorder, add/delete slots, and independent Top/Bottom end-zone toggles), multi-zone `EDIT MACRO` popover with live drag-to-bind, Trackpad-native scroll-wheel input, and vector toolbar/control glyphs.
+- Promote `OTHER: THRU/MUTE`, `BYPASS`, `MIDI 4 BARS`, and `MIDI MAP` to top-level controls, deduplicate redundant menu entries across track/pattern/settings menus, and add `UNDO` / `REDO`, non-destructive `Duplicate to New Track`, track reorder/remove with choke remapping, scoped/phase-matched `.mid` drag export, per-editor `LookAndFeel` instances, cached dot-matrix raster panels, `GestureSafeSliderAttachment`, and SafePointer-hardened MIDI Learn callbacks.
+
 ## 0.1.0-alpha.4
 
 - Add a Windows x64 VST3 preview built with Visual Studio 2022.
@@ -25,5 +43,3 @@
 - Up to 16 tracks, MIDI Learn, Mute/Solo, modulation, division, and groove controls.
 - MIDI note map starters for GM, XLN Addictive Drums 2 Standard, XO eight slots, and editable chromatic pads.
 - Recording-state transport handling for Logic Pro.
-
-Host compatibility testing is ongoing.
