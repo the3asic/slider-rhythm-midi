@@ -752,9 +752,19 @@ static void runAuditV3RegressionTests() {
                      ("FREEZE: AU versionHint mismatch for " + id).toRawUTF8());
         };
 
+        auto verifyFloatParam = [&] (const juce::String& id, float minV, float maxV, int expectedHint) {
+            auto* rp = dynamic_cast<juce::AudioParameterFloat*> (p->parameters().getParameter (id));
+            require (rp != nullptr, ("FREEZE: Missing float param " + id).toRawUTF8());
+            const auto r = rp->getNormalisableRange();
+            require (std::abs (r.start - minV) < 1e-6f && std::abs (r.end - maxV) < 1e-6f && ! rp->isDiscrete(),
+                     ("FREEZE: Continuous float range altered on " + id).toRawUTF8());
+            require (rp->getVersionHint() == expectedHint,
+                     ("FREEZE: AU versionHint mismatch for " + id).toRawUTF8());
+        };
+
         verifyIntParam ("global_swing", -100, 100, upstreamcompat::kAuHintGen2GlobalSwing);
         for (int t = 0; t < sliderseq::maxTracks; ++t) {
-            verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "slot"), 0, 13, upstreamcompat::kAuHintGen1CoreTrackParams);
+            verifyFloatParam (SliderRhythmMidiProcessor::paramId (t, "slot"), 0.0f, 1.0f, upstreamcompat::kAuHintGen1CoreTrackParams);
             verifyChoiceParam (SliderRhythmMidiProcessor::paramId (t, "rate"), 5, upstreamcompat::kAuHintGen1CoreTrackParams);
             verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "velocity"), 1, 127, upstreamcompat::kAuHintGen1CoreTrackParams);
             verifyIntParam (SliderRhythmMidiProcessor::paramId (t, "groove"), 0, 100, upstreamcompat::kAuHintGen1CoreTrackParams);
@@ -798,8 +808,8 @@ static void runAuditV3RegressionTests() {
         require (midi.isEmpty(), "V3-14a: Zero-sample processBlock must leave MIDI output empty");
         zp->syncAudioCcToApvts();
         const int zeroSlot = zp->snapshot()->sequence.tracks[0].slot;
-        auto* slotParam = dynamic_cast<juce::AudioParameterInt*> (zp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "slot")));
-        require (zeroSlot == 13 && slotParam != nullptr && slotParam->get() == 13,
+        auto* slotParam = dynamic_cast<juce::AudioParameterFloat*> (zp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "slot")));
+        require (zeroSlot == 13 && slotParam != nullptr && std::abs (slotParam->get() - 1.0f) < 1e-5f,
                  "V3-14a: Zero-sample mapped slot CC failed to update snapshot and APVTS");
 
         // 14b: TGL mute CC in 0-sample block toggles immediately (never swallowed by updateToggleEdgeOnly).
@@ -932,5 +942,132 @@ static void runAuditV3RegressionTests() {
                  && ! sp->hasPendingHostOrAudioChanges()
                  && sp->stateVersion() > sHost->snapshotVersion,
                  "V3-15: Secondary snapshot draining non-APVTS op must leave stateVersion > prior snapshotVersion");
+    }
+
+    // 16. Proportional host fader division across arbitrary activeZones / end-zones (zero upper dead-zone, hysteresis, 0-alloc, no sub-slot voice cutoff).
+    {
+        auto fp = std::make_unique<SliderRhythmMidiProcessor>();
+        TestPlayHead ph;
+        ph.bpm = 120.0;
+        ph.ppq = 0.0;
+        ph.playing = true;
+        fp->setPlayHead (&ph);
+        fp->prepareToPlay (48000.0, 256);
+
+        // Configure Track 0 = 8 slots (0..8..T, 10 entries, span=9) and Track 1 = 7 slots (0..7..T, 9 entries, span=8).
+        fp->setTrackActiveZones (0, 8);
+        fp->setTrackActiveZones (1, 7);
+
+        auto* p0 = fp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (0, "slot"));
+        auto* p1 = fp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (1, "slot"));
+        require (p0 != nullptr && p1 != nullptr && ! p0->isDiscrete() && ! p1->isDiscrete(),
+                 "V3-16: Host slot parameters must be continuous [0..1] for smooth proportional division");
+
+        // Default normalized value reflects current activeZones (Track 1 default slot 4 on span 8 = 0.50).
+        require (std::abs (p0->getDefaultValue() - (4.0f / 9.0f)) < 1e-5f,
+                 "V3-16: Track 0 (8 slots) default normalized value must be 4/9");
+        require (std::abs (p1->getDefaultValue() - 0.5f) < 1e-5f,
+                 "V3-16: Track 1 (7 slots) default normalized value must be 4/8 = 0.5");
+
+        juce::AudioBuffer<float> audio (2, 256);
+        juce::MidiBuffer midi;
+
+        // Every single entry 0..9 on Track 0 and 0..8 on Track 1 is reached at its exact proportional % up to 100%.
+        for (int s = 0; s <= 9; ++s) {
+            const float norm = static_cast<float> (s) / 9.0f;
+            p0->setValueNotifyingHost (norm);
+            midi.clear();
+            fp->processBlock (audio, midi);
+            require (fp->snapshot()->sequence.tracks[0].slot == s,
+                     "V3-16: Track 0 (8 slots) failed proportional host fader mapping");
+        }
+        for (int s = 0; s <= 8; ++s) {
+            const float norm = static_cast<float> (s) / 8.0f;
+            p1->setValueNotifyingHost (norm);
+            midi.clear();
+            fp->processBlock (audio, midi);
+            require (fp->snapshot()->sequence.tracks[1].slot == s,
+                     "V3-16: Track 1 (7 slots) failed proportional host fader mapping");
+        }
+
+        // At 80% fader throw on Track 1 (7 slots): must still be in rhythm zone (slot 6), NEVER prematurely clamped to TOP!
+        p1->setValueNotifyingHost (0.76f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 6 && p1->getText (0.76f, 16) == "6",
+                 "V3-16: Track 1 at 76% prematurely hit TOP instead of proportional slot 6");
+
+        // End-zones OFF: only 3 rhythm slots (1..3, span=2) -> 0%=1, 50%=2, 100%=3.
+        fp->setTrackActiveZones (2, 3);
+        fp->setTrackBottomMode (2, sliderseq::EndZoneMode::off);
+        fp->setTrackTopMode (2, sliderseq::EndZoneMode::off);
+        auto* p2 = fp->parameters().getParameter (SliderRhythmMidiProcessor::paramId (2, "slot"));
+        require (p2 != nullptr, "V3-16: Missing Track 2 slot param");
+        const std::array<std::pair<float, int>, 3> threeZoneCases {{ { 0.0f, 1 }, { 0.5f, 2 }, { 1.0f, 3 } }};
+        for (const auto& [norm, expectedSlot] : threeZoneCases) {
+            p2->setValueNotifyingHost (norm);
+            midi.clear();
+            fp->processBlock (audio, midi);
+            require (fp->snapshot()->sequence.tracks[2].slot == expectedSlot
+                     && p2->getText (norm, 16) == juce::String (expectedSlot),
+                     "V3-16: End-zones-OFF 3-slot track failed 0%/50%/100% division");
+        }
+
+        // Sub-slot analog fader movement inside the same slot must NOT cut off a sustained generated note or allocate heap memory.
+        fp->edit ([] (auto& s) {
+            auto& tr = s.sequence.tracks[1];
+            tr.slot = 4;
+            tr.gateTicks = 288.0; // Long 3/8 gate spanning multiple blocks
+            tr.patterns[3].steps.fill (false);
+            tr.patterns[3].steps[0] = true;
+        });
+        ph.ppq = 0.0;
+        midi.clear();
+        fp->processBlock (audio, midi);
+        bool sawOnset = false;
+        for (const auto m : midi)
+            if (m.getMessage().isNoteOn()) sawOnset = true;
+        require (sawOnset, "V3-16: Expected beat-1 Note On on Track 1 Slot 4");
+
+        // Move DAW host fader within Slot 4's proportional band (0.50 -> 0.52 -> 0.48) and across hysteresis band (0.5625 + 0.005 = 0.5675 stays 4):
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        int prematureNoteOffs = 0;
+        int blockIdx = 1;
+        for (float subNorm : { 0.52f, 0.48f, 0.567f }) {
+            p1->setValue (subNorm);
+            p1->sendValueChangedMessageToListeners (subNorm);
+            midi.clear();
+            ph.ppq = blockIdx * (256.0 * 120.0 / (60.0 * 48000.0));
+            ++blockIdx;
+            fp->processBlock (audio, midi);
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOff()) ++prematureNoteOffs;
+        }
+        gCountAllocations = false;
+        require (gAllocationCount == 0, "V3-16: Proportional host fader modulation allocated heap memory on audio thread");
+        require (prematureNoteOffs == 0 && fp->snapshot()->sequence.tracks[1].slot == 4,
+                 "V3-16: Sub-slot fader movement or hysteresis band falsely retriggered/cut off active voice");
+
+        // Crossing past hysteresis (0.58 > 0.5725) transitions cleanly to Slot 5 and flushes the old note cleanly!
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        ph.ppq = blockIdx * (256.0 * 120.0 / (60.0 * 48000.0));
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16: Crossing proportional boundary failed to advance Track 1 from Slot 4 to Slot 5");
+
+        // Save/reload round-trip preserves exact activeZones, slot, and proportional APVTS value.
+        juce::MemoryBlock stateBlob;
+        fp->getStateInformation (stateBlob);
+        auto reloaded = std::make_unique<SliderRhythmMidiProcessor>();
+        reloaded->setStateInformation (stateBlob.getData(), static_cast<int> (stateBlob.getSize()));
+        auto* rp1 = reloaded->parameters().getParameter (SliderRhythmMidiProcessor::paramId (1, "slot"));
+        require (reloaded->snapshot()->sequence.tracks[1].activeZones == 7
+                 && reloaded->snapshot()->sequence.tracks[1].slot == 5
+                 && rp1 != nullptr
+                 && std::abs (rp1->getValue() - (5.0f / 8.0f)) < 1e-5f,
+                 "V3-16: Save/reload failed to preserve proportional APVTS value for 7-slot track");
     }
 }

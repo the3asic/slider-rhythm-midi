@@ -495,8 +495,14 @@ private:
             targetValBox.setEnabled (hasTarget);
             targetValBox.setRange (minV, std::max (minV + 1, maxV), 1);
             const auto tgt = z.target;
-            targetValBox.textFromValueFunction = [tgt] (double v) {
-                return formatMacroTargetValue (tgt, static_cast<int> (std::lround (v)));
+            const int zonesForFmt = track.activeZones;
+            const auto botForFmt = track.bottomMode;
+            const auto topForFmt = track.topMode;
+            targetValBox.textFromValueFunction = [tgt, zonesForFmt, botForFmt, topForFmt] (double v) {
+                const int iv = static_cast<int> (std::lround (v));
+                if (tgt == sliderseq::MacroTarget::slot)
+                    return formatMacroSlotTargetValue (iv, zonesForFmt, botForFmt, topForFmt);
+                return formatMacroTargetValue (tgt, iv);
             };
             targetValBox.valueFromTextFunction = [this, tgt, minV, maxV] (const juce::String& text) {
                 const auto up = text.trim().removeCharacters (" ").toUpperCase();

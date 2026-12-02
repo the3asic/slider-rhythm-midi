@@ -362,6 +362,59 @@ inline void applyTrackSlotValue (TrackType& track, int rawSlot) noexcept {
         track.lastPatternSlot = std::clamp (track.lastPatternSlot, 1, std::clamp (track.activeZones, 1, slotsPerTrack));
 }
 
+// Maps normalized host parameter [0..1] proportionally across the track's active entries [minS..maxS],
+// with a narrow proportional hysteresis band (~1% of travel) on adjacent boundary crossings so analog
+// hardware faders mapped via DAW Remote Controls / VST3 automation never chatter between neighboring slots.
+inline float trackSlotToNormalized (int slot, int activeZones, EndZoneMode bottomMode, EndZoneMode topMode) noexcept {
+    const int minS = trackMinSlot (bottomMode);
+    const int maxS = trackMaxSlot (activeZones, topMode);
+    if (maxS <= minS)
+        return 0.0f;
+    const int clamped = std::clamp (slot, minS, maxS);
+    return static_cast<float> (clamped - minS) / static_cast<float> (maxS - minS);
+}
+
+inline int normalizedToTrackSlot (float norm01, int activeZones, EndZoneMode bottomMode, EndZoneMode topMode) noexcept {
+    const int minS = trackMinSlot (bottomMode);
+    const int maxS = trackMaxSlot (activeZones, topMode);
+    if (maxS <= minS)
+        return minS;
+    if (! std::isfinite (norm01) || norm01 <= 0.0f)
+        return minS;
+    if (norm01 >= 1.0f)
+        return maxS;
+    const double exact = static_cast<double> (minS) + static_cast<double> (norm01) * static_cast<double> (maxS - minS);
+    return std::clamp (static_cast<int> (std::lround (exact)), minS, maxS);
+}
+
+inline int normalizedToTrackSlotWithHysteresis (float norm01, int currentSlot,
+                                                int activeZones, EndZoneMode bottomMode, EndZoneMode topMode) noexcept {
+    const int minS = trackMinSlot (bottomMode);
+    const int maxS = trackMaxSlot (activeZones, topMode);
+    if (maxS <= minS)
+        return minS;
+    if (! std::isfinite (norm01) || norm01 <= 0.0f)
+        return minS;
+    if (norm01 >= 1.0f)
+        return maxS;
+    const double clamped = std::clamp (static_cast<double> (norm01), 0.0, 1.0);
+    const double span = static_cast<double> (maxS - minS);
+    const double exact = static_cast<double> (minS) + clamped * span;
+    const int candidate = std::clamp (static_cast<int> (std::lround (exact)), minS, maxS);
+    const int clampedCur = std::clamp (currentSlot, minS, maxS);
+    if (candidate == clampedCur)
+        return clampedCur;
+    if (std::abs (candidate - clampedCur) == 1) {
+        const double boundary = (static_cast<double> (std::min (candidate, clampedCur) - minS) + 0.5) / span;
+        const double hyst = std::min (0.01, 0.12 / span);
+        if (candidate > clampedCur && clamped < boundary + hyst)
+            return clampedCur;
+        if (candidate < clampedCur && clamped > boundary - hyst)
+            return clampedCur;
+    }
+    return candidate;
+}
+
 // Maps 7-bit hardware MIDI CC (0..127) to track slot [minS..maxS] with 1.5-CC hysteresis around step boundaries
 // to prevent jittery hardware faders oscillating across zone borders (e.g. 12 <-> TOP THRU), while guaranteeing
 // exact CC 0 -> minS and CC 127 -> maxS endpoint reachability.

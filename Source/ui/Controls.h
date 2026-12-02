@@ -86,6 +86,14 @@ inline void disableKeyboardFocusTree (juce::Component& root) {
             disableKeyboardFocusTree (*child);
 }
 
+inline juce::String formatMacroSlotTargetValue (int value, int activeZones,
+                                                 sliderseq::EndZoneMode bottomMode,
+                                                 sliderseq::EndZoneMode topMode) {
+    if (sliderseq::isTrackInBottomZone (value, bottomMode)) return "0 BOT";
+    if (sliderseq::isTrackInTopZone (value, activeZones, topMode)) return "TOP";
+    return "S" + juce::String (std::clamp (value, 1, std::clamp (activeZones, 1, sliderseq::slotsPerTrack))).paddedLeft ('0', 2);
+}
+
 inline juce::String formatMacroTargetValue (sliderseq::MacroTarget target, int value) {
     const int v = sliderseq::clampMacroTargetValue (target, value);
     switch (target) {

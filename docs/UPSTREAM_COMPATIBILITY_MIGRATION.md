@@ -10,8 +10,8 @@ During early `0.1.0-alpha.*` development, two core per-track concepts evolved su
 
 1. **Per-track Fader Slot (`tXX_slot`)**
    - **Pre-release alpha (`v1`–`v4`)**: 0..12 integer range (`0 = EMPTY`, `1..12 = rhythm slots`). There was no top end-zone detent (`TOP:THRU` / `TOP:MUTE`), and no per-track configurable `activeZones`.
-   - **v1.0 Freeze Baseline (`v5`)**: `0..13` integer range (`0 = Bottom End-Zone`, `1..N = Active Pattern Zones`, `N+1 = Top End-Zone` up to `13`).
-   - **Why not freeze `0..12`?** Keeping `0..12` permanently would force either splitting the physical fader's top THRU detent into a separate non-contiguous host parameter (breaking single-lane DAW automation of a continuous hardware fader sweep from `0 MUTE` through `1..12` to `T THRU`), or adding a second duplicate parameter ID (`tXX_slot_v2`) that pollutes every DAW's automation menu forever.
+   - **v1.0 Freeze Baseline (`v5`)**: Normalized `0.0..1.0` proportional range (`0%..100%` evenly spans `0 = Bottom End-Zone` when enabled, `1..N = Active Pattern Zones`, and `N+1 = Top End-Zone` when enabled, with dynamic `"0 BOT"` / `"1".."N"` / `"TOP"` text formatting).
+   - **Why proportional `0.0..1.0` instead of fixed `0..12` or `0..13`?** Keeping `0..12` would break single-lane automation across `TOP:THRU`, while a fixed `0..13` integer step count leaves the upper fader travel dead whenever a track uses fewer than 12 active rhythm slots. Proportional `0.0..1.0` preserves identical step positions on default 12-slot tracks while letting hardware faders mapped via DAW controller/remote-control lanes utilize the full `0%..100%` throw for any `1..12` slot count.
 
 2. **Global Swing (`global_swing`) & Per-Track Swing Scale (`tXX_groove`)**
    - **Pre-release alpha (`v1`–`v3`)**: Each track had an independent bipolar `0..100` groove (`50 = straight`, `>50 = 8th swing`, `<50 = 16th shuffle`) with no single global master swing.
@@ -31,7 +31,7 @@ Every parameter ID, range, interval, and AU `ParameterID` `versionHint` below is
 | Parameter ID | Count | Type & Range | Default | AU `versionHint` | Semantics |
 | --- | ---: | --- | ---: | :---: | --- |
 | `global_swing` | 1 | `Int (-100..+100)` | `0` | `2` (`Gen 2`) | Master swing: `-100%` 16th shuffle, `0%` straight, `+100%` 8th swing |
-| `t01_slot` .. `t16_slot` | 16 | `Int (0..13)` | `4` | `1` (`Gen 1`) | 3-zone fader position (`0` bottom, `1..N` patterns, `N+1` top detent) |
+| `t01_slot` .. `t16_slot` | 16 | `Float (0.0..1.0)` | `4/13` | `1` (`Gen 1`) | Proportional 3-zone fader position (`0%..100%` evenly spans `0` bottom, `1..N` active slots, `T` top detent) |
 | `t01_rate` .. `t16_rate` | 16 | `Choice (0..4)` | `2` (`1x`) | `1` (`Gen 1`) | Clock division: `1/3`, `1/2`, `1x`, `2x`, `3x` |
 | `t01_velocity` .. `t16_velocity` | 16 | `Int (1..127)` | `100` | `1` (`Gen 1`) | Track base MIDI velocity |
 | `t01_groove` .. `t16_groove` | 16 | `Int (0..100)` | `100` | `1` (`Gen 1`) | Per-track Swing % scaling `global_swing` |
@@ -70,5 +70,5 @@ If the upstream repository (`Slider Rhythm Lab`) wants to evaluate or merge thes
 
 - **Brand & Bundle Identity Separation**: `CMakeLists.txt` and `CMakePresets.json` separate identity cleanly via CMake cache variables (`SLIDER_COMPANY_NAME`, `SLIDER_BUNDLE_ID`, `SLIDER_PLUGIN_MANUFACTURER_CODE`, `SLIDER_PLUGIN_CODE`, `SLIDER_PRODUCT_NAME`), defaulting to `Slider Rhythm Lab` / `Slrh` / `SlrM` / `Slider Rhythm MIDI`.
 - **Decision Point for Upstream**:
-  - **Option A (Recommended for v1.0)**: Adopt the v1.0 145-parameter freeze baseline documented above. All existing `v1`–`v4` DAW project files migrate automatically on open, while DAW automation tracks start cleanly with the 3-zone fader (`0..13`) and master `global_swing` (`-100..+100`).
+  - **Option A (Recommended for v1.0)**: Adopt the v1.0 145-parameter freeze baseline documented above. All existing `v1`–`v4` DAW project files migrate automatically on open, while DAW automation tracks start cleanly with the proportional 3-zone fader (`0.0..1.0`) and master `global_swing` (`-100..+100`).
   - **Option B (If an external user base already relies on `v0.1.0-alpha.4` automation lanes)**: Keep `tXX_slot` normalized to `0..12` via the helpers already provided in `upstreamcompat::legacyV4NormalizedSlotToV5()` / `v5SlotToLegacyV4Normalized()` and expose the top zone as a separate Gen-4 boolean parameter. All real-time audio safety, MIDI lifecycle, persistence, Undo/Redo, and UI architecture improvements remain 100% independent of this choice.

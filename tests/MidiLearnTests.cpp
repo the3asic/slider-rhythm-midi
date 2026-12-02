@@ -466,7 +466,7 @@ int main (int argc, char** argv) {
 
         globalSwingParam->setValueNotifyingHost (globalSwingParam->convertTo0to1 (34.0f));
         loopParam->setValueNotifyingHost (loopParam->convertTo0to1 (4.0f));
-        slotParam->setValueNotifyingHost (slotParam->convertTo0to1 (2.0f));
+        slotParam->setValueNotifyingHost (sliderseq::trackSlotToNormalized (2, 12, sliderseq::EndZoneMode::block, sliderseq::EndZoneMode::thru));
         velParam->setValueNotifyingHost (velParam->convertTo0to1 (77.0f));
         macroParam->setValueNotifyingHost (macroParam->convertTo0to1 (55.0f));
 
@@ -2946,17 +2946,21 @@ static void runAuditV2RegressionTests() {
             v2File.deleteFile();
         }
 
-        // L2: Host parameter t01_slot formats "TOP" when activeZones == 4 and value == 5 (with topMode != off).
+        // L2: Host parameter t01_slot proportionally spans [0..1] across activeZones=4 (0 BOT, 1..4, TOP=5).
         {
             auto proc = std::make_unique<SliderRhythmMidiProcessor>();
             proc->setTrackActiveZones (0, 4);
             proc->setTrackTopMode (0, sliderseq::EndZoneMode::thru);
             auto* slotParam = proc->parameters().getParameter ("t01_slot");
             require (slotParam != nullptr, "L2: Missing t01_slot param");
-            const auto txt = slotParam->getText (slotParam->convertTo0to1 (5.0f), 32);
-            require (txt == "TOP", "L2: Host slot text for activeZones=4, value=5 must be TOP");
-            const int parsedTop = static_cast<int> (std::lround (slotParam->convertFrom0to1 (slotParam->getValueForText ("TOP"))));
-            require (parsedTop == 5, "L2: Parsing TOP for activeZones=4 must map back to 5");
+            const auto txt = slotParam->getText (1.0f, 32);
+            require (txt == "TOP", "L2: Host slot text for activeZones=4 at 100% must be TOP");
+            require (slotParam->getText (0.4f, 32) == "2", "L2: Host slot text for activeZones=4 at 40% must be 2");
+            const float parsedTopNorm = slotParam->getValueForText ("TOP");
+            require (std::abs (parsedTopNorm - 1.0f) < 1e-5f, "L2: Parsing TOP for activeZones=4 must map to 100% (1.0)");
+            const int parsedTop = sliderseq::normalizedToTrackSlot (
+                parsedTopNorm, 4, sliderseq::EndZoneMode::block, sliderseq::EndZoneMode::thru);
+            require (parsedTop == 5, "L2: Parsing TOP for activeZones=4 must map back to slot 5");
         }
 
         // L3: DotMatrixFont never aliases non-ASCII codepoints (e.g. U+0141 'Ł') to ASCII letters ('A').
