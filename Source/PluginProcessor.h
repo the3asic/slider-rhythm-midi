@@ -129,6 +129,7 @@ public:
         bool hasAudioObservedHostVal = false;
         float audioObservedHostVal = 0.0f;
         uint32_t audioHostEpoch = 0;
+        uint32_t slotBaselineGen = 0;
         sliderseq::RenderPattern pattern {};
     };
 
@@ -338,6 +339,8 @@ private:
         BindingArray bindings {};
         float hostBaselineGlobalSwing = 0.0f;
         std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks> hostBaselineParams {};
+        std::array<uint32_t, sliderseq::maxTracks> slotBaselineGen {};
+        std::array<uint32_t, sliderseq::maxTracks> syncedAudioHostSlotSeq {};
     };
 
     // Compact routing snapshot (~320 bytes instead of 7,576-byte RenderState) for cheap audio-thread diff checks.
@@ -480,17 +483,23 @@ private:
     juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     static uint32_t packSlotFormat (int activeZones, sliderseq::EndZoneMode topMode, sliderseq::EndZoneMode bottomMode) noexcept;
     static RoutingSnapshot captureRoutingSnapshot (const sliderseq::RenderState& render) noexcept;
-    static void applyOpToAudio (const StateOp& op, FullAudioState& target) noexcept;
+    void applyOpToAudio (const StateOp& op, FullAudioState& target) noexcept;
     static void applyOpToSnapshot (const StateOp& op, Snapshot& target);
     static FullAudioState makeAudioState (const Snapshot& src, uint64_t seq, uint64_t drainedAudioOpSeq,
                                           uint32_t restoreGenVal, bool bindingsTouched,
                                           float baselineGlobalSwing,
-                                          const std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks>& baselineParams) noexcept;
+                                          const std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks>& baselineParams,
+                                          const std::array<uint32_t, sliderseq::maxTracks>& slotBaselineGens,
+                                          const std::array<uint32_t, sliderseq::maxTracks>& syncedAudioSlotSeqs) noexcept;
     static bool shouldPassNoteThrough (const sliderseq::RenderState& render, int channel, int note) noexcept;
     static bool isProtectedControlCc (int ccNumber) noexcept;
     static int midiMessagePriorityTier (const uint8_t* data, int numBytes) noexcept;
 
     float loadRawTrackParam (int trackIndex, int paramIdx) const noexcept;
+    void bumpMessageSlotBaselineLocked (size_t trackIdx) noexcept;
+    bool resolveMessageHostSlotLocked (size_t trackIdx, float vSlot, uint32_t& outObservedAudioSeq,
+                                       int& outResolvedSlot, bool& outHasNewerAudio,
+                                       bool& outMatchesAudioRaw) const noexcept;
     bool isAudioHostParamStillCurrentLocked (int trackIndex, int paramIdx, float observedVal, uint32_t observedEpoch,
                                              float* outCurrentRaw = nullptr) const noexcept;
     void recomputePendingAudioCcFlagLocked() noexcept;
@@ -577,6 +586,9 @@ private:
     std::array<std::array<std::atomic<uint32_t>, kTrackHostParamCount>, sliderseq::maxTracks> audioTrackHostEpoch {};
     std::atomic<uint64_t> globalSwingWriteback { 0 };
     std::array<std::array<std::atomic<uint64_t>, kTrackHostParamCount>, sliderseq::maxTracks> trackParamWriteback {};
+    std::array<std::atomic<uint32_t>, sliderseq::maxTracks> audioHostSlotSeq {};
+    std::array<std::atomic<uint64_t>, sliderseq::maxTracks> audioHostSlotState {};
+    std::array<std::atomic<uint64_t>, sliderseq::maxTracks> messageHostSlotState {};
 
     // Strict lock ordering: apvtsNotifyMutex (outer, recursive) -> messageMutex (inner). Audio thread locks neither.
     mutable std::recursive_mutex apvtsNotifyMutex;
@@ -588,6 +600,8 @@ private:
     uint64_t lastRestoreSeq = 0;
     uint64_t lastBindingEditSeq = 0;
     uint64_t lastDrainedAudioOpSeq = 0;
+    std::array<uint32_t, sliderseq::maxTracks> messageSlotBaselineGen {};
+    std::array<uint32_t, sliderseq::maxTracks> lastSyncedAudioHostSlotSeq {};
     ApvtsSyncDelta pendingAudioCcApvtsDelta {};
     ApvtsSyncDelta inFlightApvtsPending {};
     bool hasPendingAudioCcApvtsDelta = false;
@@ -625,6 +639,8 @@ private:
     uint32_t lastConsumedGlobalWbSeq = 0;
     std::array<std::array<uint64_t, kTrackHostParamCount>, sliderseq::maxTracks> lastTrackAudioCcOpSeq {};
     std::array<std::array<uint32_t, kTrackHostParamCount>, sliderseq::maxTracks> lastConsumedTrackWbSeq {};
+    std::array<bool, sliderseq::maxTracks> hasAudioSlotCcAtSeq {};
+    std::array<uint32_t, sliderseq::maxTracks> audioSlotCcSeq {};
     std::array<std::array<uint64_t, controlCount>, sliderseq::maxTracks> audioBindingOpSeq {};
     std::array<std::array<bool, controlCount>, sliderseq::maxTracks> audioToggleLastHigh {};
     std::array<uint8_t, 128> boundCcMask {};

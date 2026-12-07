@@ -1069,5 +1069,165 @@ static void runAuditV3RegressionTests() {
                  && rp1 != nullptr
                  && std::abs (rp1->getValue() - (5.0f / 8.0f)) < 1e-5f,
                  "V3-16: Save/reload failed to preserve proportional APVTS value for 7-slot track");
+
+        // 16a: Cross-thread hysteresis parity (audio 0.58 -> 0.56 before snapshot(), even when message baseline was pre-seeded at 0.56).
+        // On Track 1 (7 active zones + BOT + TOP, span=8), 4<->5 midpoint is 0.5625 with hysteresis [0.5525..0.5725].
+        fp->edit ([] (auto& s) {
+            for (int t = 0; t < s.sequence.trackCount; ++t)
+                s.sequence.tracks[static_cast<size_t> (t)].muted = (t != 1);
+            auto& tr = s.sequence.tracks[1];
+            tr.slot = 4;
+            tr.midiChannel = 10;
+            tr.midiNote = 38;
+            tr.gateTicks = 12.0;
+            tr.patterns[3].grid = 16;
+            tr.patterns[3].subdivision = 16;
+            tr.patterns[3].length = 16;
+            tr.patterns[3].steps.fill (false);
+            tr.patterns[3].steps[0] = true; // Slot 4 fires on step 0 (0.00 PPQ)
+            tr.patterns[4].grid = 16;
+            tr.patterns[4].subdivision = 16;
+            tr.patterns[4].length = 16;
+            tr.patterns[4].steps.fill (false);
+            tr.patterns[4].steps[1] = true; // Slot 5 fires on step 1 (0.25 PPQ)
+        });
+        ph.playing = false;
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4,
+                 "V3-16a: Pre-seeded 0.56 inside hysteresis from Slot 4 must remain Slot 4");
+
+        // Rapid host spike 0.56 -> 0.58 -> 0.56 across two audio blocks with NO intervening snapshot():
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        gCountAllocations = false;
+        require (gAllocationCount == 0, "V3-16a: Cross-thread host slot hysteresis sync allocated heap memory");
+        require (fp->hasPendingHostOrAudioChanges(),
+                 "V3-16a: Pending audio-resolved hysteresis slot transition must be visible even when raw returned to 0.56");
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16a: Message snapshot diverged to Slot 4 after audio 0.58 -> 0.56 hysteresis transition to Slot 5");
+        require (! fp->hasPendingHostOrAudioChanges(),
+                 "V3-16a: Pending flag must clear once snapshot adopts audio-resolved Slot 5");
+
+        juce::MemoryBlock hystBlob;
+        fp->getStateInformation (hystBlob);
+        auto hystReloaded = std::make_unique<SliderRhythmMidiProcessor>();
+        hystReloaded->setStateInformation (hystBlob.getData(), static_cast<int> (hystBlob.getSize()));
+        require (hystReloaded->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16a: Saved project state must persist Slot 5 after 0.58 -> 0.56 hysteresis settle");
+
+        // An unrelated UI edit on Track 0 must NOT revert Track 1 audio playback from Slot 5 back to Slot 4!
+        fp->edit ([] (auto& s) {
+            s.sequence.tracks[0].patterns[0].steps[0] = ! s.sequence.tracks[0].patterns[0].steps[0];
+        });
+        ph.playing = true;
+        ph.ppq = 0.0;
+        bool sawStep0Hit = false;
+        bool sawStep1Hit = false;
+        const double ppqPerBlock = 256.0 * 120.0 / (60.0 * 48000.0);
+        for (int b = 0; b < 32; ++b) {
+            midi.clear();
+            fp->processBlock (audio, midi);
+            for (const auto m : midi) {
+                const auto msg = m.getMessage();
+                if (msg.isNoteOn() && msg.getNoteNumber() == 38) {
+                    if (ph.ppq < 0.15) sawStep0Hit = true;
+                    if (ph.ppq >= 0.20 && ph.ppq < 0.35) sawStep1Hit = true;
+                }
+            }
+            ph.ppq += ppqPerBlock;
+        }
+        require (! sawStep0Hit && sawStep1Hit && fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16a: Unrelated UI edit reverted audio playback from Slot 5 back to Slot 4");
+
+        // 16b: Split thread observation (0.58 on audio thread, then 0.56 observed by snapshot() before next processBlock).
+        ph.playing = false;
+        fp->setHostParamValue (1, "slot", 4.0f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16b: Snapshot observing 0.56 after audio 0.58 must retain Slot 5");
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16b: Subsequent audio block at 0.56 must stay on Slot 5");
+
+        // 16c: Reverse offline direction (pre-seeded 0.56 on Slot 4, then 0.58 -> snapshot() and 0.56 -> snapshot() while idle, then processBlock).
+        fp->setHostParamValue (1, "slot", 4.0f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16c: Baseline must start at Slot 4 @ 0.56");
+
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5, "V3-16c: Offline 0.58 snapshot must advance to Slot 5");
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5, "V3-16c: Offline 0.56 snapshot must retain Slot 5");
+
+        ph.playing = true;
+        ph.ppq = 0.24;
+        sawStep1Hit = false;
+        for (int b = 0; b < 6; ++b) {
+            midi.clear();
+            fp->processBlock (audio, midi);
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 38)
+                    sawStep1Hit = true;
+            ph.ppq += ppqPerBlock;
+        }
+        require (sawStep1Hit && fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16c: Audio thread failed to adopt offline message-resolved Slot 5 when raw returned to 0.56");
+
+        // 16d: Mapped MIDI CC slot jump immediately after host 0.58 -> 0.56 hysteresis settle must NOT be clobbered by audioHostSlotState.
+        ph.playing = false;
+        fp->edit ([] (auto& s) {
+            s.sequence.tracks[1].slot = 4;
+            s.bindings[1][SliderRhythmMidiProcessor::slot] = {
+                29, 1, SliderRhythmMidiProcessor::BindingKind::cc, SliderRhythmMidiProcessor::TriggerMode::toggle, false
+            };
+        });
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        // Before snapshot() drains 0.58 -> 0.56 (Slot 5), send mapped CC 29 = 112 (-> Slot 7 on 0..8 range):
+        sendCC (*fp, 29, 112, 1);
+        require (fp->snapshot()->sequence.tracks[1].slot == 7,
+                 "V3-16d: Audio-side MIDI CC slot jump was clobbered by prior host hysteresis ledger");
+        fp->syncAudioCcToApvts();
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 7
+                 && std::abs (p1->getValue() - (7.0f / 8.0f)) < 1e-5f,
+                 "V3-16d: CC writeback after host hysteresis failed to settle Track 1 at Slot 7 (7/8)");
     }
 }
