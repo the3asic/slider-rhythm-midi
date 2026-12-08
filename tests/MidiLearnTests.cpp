@@ -3979,6 +3979,10 @@ static void runRtAllocationRegressionTest() {
     proc->prepareToPlay (48000.0, 64);
     juce::AudioBuffer<float> audio (0, 64);
 
+    // Let JUCE's background TimerThread finish its one-time thread startup (CallTimersMessage) and first 30 Hz post
+    // (MessageQueue::messages initial capacity), after which TimerThread parks inside its 300 ms wait without pumping Cocoa/GCD.
+    std::this_thread::sleep_for (std::chrono::milliseconds (50));
+
     std::array<juce::MidiBuffer, 64> freshEmptyBuffers;
     for (auto& b : freshEmptyBuffers)
         require (b.data.getRawDataPointer() == nullptr, "M2 test setup expected empty MidiBuffer");

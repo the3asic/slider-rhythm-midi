@@ -1356,5 +1356,106 @@ static void runAuditV3RegressionTests() {
                  && std::abs (p1->getValueForText ("T:THRU") - 1.0f) < 1e-5f
                  && std::abs (p1->getValueForText ("0:MUTE") - 0.0f) < 1e-5f,
                  "V3-16g: Slot parameter valueFromString failed on S05 / SLOT 5 / decimal / T:THRU / 0:MUTE");
+
+        // 16h: Learned CC superseded by a host write before snapshot() must preserve the audio thread's live slot baseline
+        // so snapshot() is observationally transparent (never reverting 0.57 back to stale Slot 4).
+        ph.playing = false;
+        fp->setHostParamValue (1, "slot", 4.0f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16h: Baseline must start at Slot 4");
+
+        // Audio processes 0.58 -> 0.56 without a snapshot (settling on Slot 5), then receives learned CC 112 (Slot 7):
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        sendCC (*fp, 29, 112, 1); // Slot 7
+
+        // Before another audio block runs, host writes 0.57 (inside 4<->5 hysteresis [0.5525..0.5725]) and calls snapshot():
+        // CC 112 is rejected because APVTS moved away from 0.56, and resolving 0.57 from audio's live Slot 7 baseline yields Slot 5!
+        p1->setValue (0.57f);
+        p1->sendValueChangedMessageToListeners (0.57f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16h: Snapshot after rejected CC lost audio hysteresis baseline and reverted 0.57 to stale Slot 4");
+
+        ph.playing = true;
+        ph.ppq = 0.24;
+        sawStep1Hit = false;
+        for (int b = 0; b < 6; ++b) {
+            midi.clear();
+            fp->processBlock (audio, midi);
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 38)
+                    sawStep1Hit = true;
+            ph.ppq += ppqPerBlock;
+        }
+        require (sawStep1Hit && fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16h: Audio playback after rejected-CC snapshot failed to play Slot 5");
+
+        // Adjacent CC variant: start at Slot 4, learned CC 96 selects Slot 6, then host writes 0.68 (inside 5<->6 hysteresis [0.6775..0.6975]):
+        // both audio-without-snapshot and snapshot-before-audio must retain Slot 6!
+        ph.playing = false;
+        fp->setHostParamValue (1, "slot", 4.0f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16h: Expected reset to Slot 4");
+        sendCC (*fp, 29, 96, 1); // CC 96 -> Slot 6 on 0..8 range
+        p1->setValue (0.68f);
+        p1->sendValueChangedMessageToListeners (0.68f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 6,
+                 "V3-16h: Adjacent rejected-CC hysteresis baseline failed to retain Slot 6 at 0.68");
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 6,
+                 "V3-16h: Subsequent audio block at 0.68 must stay on Slot 6");
+
+        // 16i: Concurrent two-thread bracketed sampling stress (prevents stale pre-spike 0.54 sample from being stamped
+        // with post-spike audioSlotSeq and reverting audio playback from Slot 5 back to Slot 4).
+        fp->setHostParamValue (1, "slot", 4.0f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16i: Baseline must start at Slot 4");
+
+        std::atomic<bool> workerDone { false };
+        std::thread audioWorker ([&]() {
+            juce::AudioBuffer<float> wAudio (2, 32);
+            juce::MidiBuffer wMidi;
+            for (int iter = 0; iter < 600; ++iter) {
+                p1->setValue (0.54f);
+                p1->sendValueChangedMessageToListeners (0.54f);
+                wMidi.clear();
+                fp->processBlock (wAudio, wMidi);
+                p1->setValue (0.58f);
+                p1->sendValueChangedMessageToListeners (0.58f);
+                wMidi.clear();
+                fp->processBlock (wAudio, wMidi);
+                p1->setValue (0.56f);
+                p1->sendValueChangedMessageToListeners (0.56f);
+                wMidi.clear();
+                fp->processBlock (wAudio, wMidi);
+            }
+            workerDone.store (true, std::memory_order_release);
+        });
+
+        while (! workerDone.load (std::memory_order_acquire)) {
+            (void) fp->hasPendingHostOrAudioChanges();
+            (void) fp->snapshot();
+        }
+        audioWorker.join();
+
+        // Audio worker finished on 0.58 -> 0.56 (Slot 5). Neither an unchanged audio block nor subsequent snapshots may revert to 4!
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16i: Concurrent snapshot interleaved with 0.54 -> 0.58 -> 0.56 stamped a stale Slot 4 record onto latest audioSeq");
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5 && ! fp->hasPendingHostOrAudioChanges(),
+                 "V3-16i: Post-concurrency quiescent state failed to settle cleanly on Slot 5");
     }
 }

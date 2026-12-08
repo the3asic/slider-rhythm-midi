@@ -1547,9 +1547,22 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
         case OpKind::setSwingGrid: sliderseq::clearLegacyGrooves (render); render.swingGrid = sliderseq::clampSwingGrid (op.arg0); break;
         case OpKind::setSlot:
             sliderseq::applyTrackSlotValue (track, op.arg0);
-            if (op.slotBaselineGen != 0ull)
+            if (op.slotBaselineGen != 0ull) {
                 target.slotBaselineGen[static_cast<size_t> (t)] = op.slotBaselineGen;
-            audioHostSlotCells[static_cast<size_t> (t)].clear();
+                audioHostSlotCells[static_cast<size_t> (t)].clear();
+            } else {
+                const size_t ti = static_cast<size_t> (t);
+                const uint64_t nextSlotSeq = audioHostSlotSeq[ti].load (std::memory_order_relaxed) + 1ull;
+                HostSlotRecord ccRec;
+                ccRec.valid = true;
+                ccRec.hasRawValue = false;
+                ccRec.recordSeq = nextSlotSeq;
+                ccRec.baselineGen = target.slotBaselineGen[ti];
+                ccRec.audioSlotSeq = nextSlotSeq;
+                ccRec.resolvedSlot = track.slot;
+                audioHostSlotCells[ti].publish (ccRec);
+                audioHostSlotSeq[ti].store (nextSlotSeq, std::memory_order_release);
+            }
             break;
         case OpKind::setActiveZones: {
             const int oldZones = track.activeZones;
@@ -1798,39 +1811,62 @@ void SliderRhythmMidiProcessor::bumpMessageSlotBaselineLocked (size_t trackIdx) 
     messageHostSlotCells[trackIdx].clear();
 }
 
-bool SliderRhythmMidiProcessor::resolveMessageHostSlotLocked (
-    size_t trackIdx, float vSlot, uint64_t& outObservedAudioSeq,
-    int& outResolvedSlot, bool& outHasNewerAudio, bool& outMatchesAudioRaw) const noexcept {
+bool SliderRhythmMidiProcessor::sampleAndResolveMessageHostSlotLocked (
+    size_t trackIdx, float& outSampledRaw, uint64_t& outObservedAudioSeq,
+    int& outResolvedSlot, bool& outHasNewerAudio, bool& outMatchesAudioRaw,
+    bool& outConsistent) const noexcept {
+    const auto& ptrs = paramPtrs[trackIdx];
     const auto& t = messageState.sequence.tracks[trackIdx];
-    const uint64_t curAudioSeq = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
-    outObservedAudioSeq = curAudioSeq;
-    outHasNewerAudio = false;
-    outMatchesAudioRaw = false;
+    outConsistent = false;
 
-    if (! pendingAudioCcApvtsDelta.dirty[trackIdx][0]
-        && curAudioSeq > lastSyncedAudioHostSlotSeq[trackIdx]) {
-        const auto& audioRec = audioHostSlotCells[trackIdx].peekLatest();
-        if (audioRec.valid
-            && audioRec.baselineGen == messageSlotBaselineGen[trackIdx]
-            && audioRec.audioSlotSeq > lastSyncedAudioHostSlotSeq[trackIdx]) {
-            outObservedAudioSeq = std::max (curAudioSeq, audioRec.audioSlotSeq);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint64_t seq1 = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
+        bool hasAudioRec = false;
+        HostSlotRecord audioSnap {};
+        if (! pendingAudioCcApvtsDelta.dirty[trackIdx][0]
+            && seq1 > lastSyncedAudioHostSlotSeq[trackIdx]) {
+            const auto& audioRec = audioHostSlotCells[trackIdx].peekLatest();
+            if (audioRec.valid
+                && audioRec.baselineGen == messageSlotBaselineGen[trackIdx]
+                && audioRec.audioSlotSeq > lastSyncedAudioHostSlotSeq[trackIdx]) {
+                hasAudioRec = true;
+                audioSnap = audioRec;
+            }
+        }
+
+        const float v1 = ptrs.slot->load (std::memory_order_acquire);
+        const uint64_t seq2 = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
+        const float v2 = ptrs.slot->load (std::memory_order_acquire);
+
+        outSampledRaw = v2;
+        outObservedAudioSeq = seq2;
+        if (hasAudioRec && audioSnap.baselineGen == messageSlotBaselineGen[trackIdx]) {
             outHasNewerAudio = true;
             const int clampedAudioSlot = sliderseq::clampTrackSlot (
-                audioRec.resolvedSlot, t.activeZones, t.bottomMode, t.topMode);
-            if (! trackParamChanged (0, vSlot, audioRec.rawValue)) {
+                audioSnap.resolvedSlot, t.activeZones, t.bottomMode, t.topMode);
+            if (audioSnap.hasRawValue && ! trackParamChanged (0, v2, audioSnap.rawValue)) {
                 outMatchesAudioRaw = true;
                 outResolvedSlot = clampedAudioSlot;
-                return true;
+            } else {
+                outMatchesAudioRaw = false;
+                outResolvedSlot = sliderseq::normalizedToTrackSlotWithHysteresis (
+                    v2, clampedAudioSlot, t.activeZones, t.bottomMode, t.topMode);
             }
+        } else {
+            outHasNewerAudio = false;
+            outMatchesAudioRaw = false;
             outResolvedSlot = sliderseq::normalizedToTrackSlotWithHysteresis (
-                vSlot, clampedAudioSlot, t.activeZones, t.bottomMode, t.topMode);
-            return true;
+                v2, t.slot, t.activeZones, t.bottomMode, t.topMode);
+        }
+
+        if (seq1 == seq2
+            && (! hasAudioRec || audioSnap.audioSlotSeq == seq2)
+            && ! trackParamChanged (0, v1, v2)) {
+            outConsistent = true;
+            return outHasNewerAudio;
         }
     }
-
-    outResolvedSlot = sliderseq::normalizedToTrackSlotWithHysteresis (
-        vSlot, t.slot, t.activeZones, t.bottomMode, t.topMode);
-    return false;
+    return outHasNewerAudio;
 }
 
 bool SliderRhythmMidiProcessor::isAudioHostParamStillCurrentLocked (
@@ -2297,15 +2333,17 @@ bool SliderRhythmMidiProcessor::hasPendingHostOrAudioChanges() const noexcept {
         const auto& prev = lastSnapshotHostValues[ti];
         const auto& inFlight = inFlightApvtsPending.dirty[ti];
         if (! inFlight[0]) {
-            const float curSlot = loadRawTrackParam (i, 0);
-            if (trackParamChanged (0, curSlot, prev[0]))
-                return true;
+            float curSlot = 0.0f;
             uint64_t obsSeq = 0ull;
             int resolvedSlot = messageState.sequence.tracks[ti].slot;
             bool hasNewerAudio = false;
             bool matchesAudioRaw = false;
-            if (resolveMessageHostSlotLocked (ti, curSlot, obsSeq, resolvedSlot, hasNewerAudio, matchesAudioRaw)
-                && resolvedSlot != messageState.sequence.tracks[ti].slot)
+            bool consistent = false;
+            sampleAndResolveMessageHostSlotLocked (
+                ti, curSlot, obsSeq, resolvedSlot, hasNewerAudio, matchesAudioRaw, consistent);
+            if (! consistent || trackParamChanged (0, curSlot, prev[0]))
+                return true;
+            if (hasNewerAudio && resolvedSlot != messageState.sequence.tracks[ti].slot)
                 return true;
         }
         for (int p = 1; p < kTrackHostParamCount; ++p) {
@@ -2341,33 +2379,41 @@ bool SliderRhythmMidiProcessor::syncApvtsToSnapshotLocked() {
         auto& t = messageState.sequence.tracks[ti];
 
         if (! inFlight[0]) {
-            const float vSlot = ptrs.slot->load (std::memory_order_relaxed);
+            float vSlot = 0.0f;
             uint64_t obsAudioSeq = 0ull;
             int nextSlot = t.slot;
             bool hasNewerAudio = false;
             bool matchesAudioRaw = false;
-            resolveMessageHostSlotLocked (ti, vSlot, obsAudioSeq, nextSlot, hasNewerAudio, matchesAudioRaw);
+            bool isConsistent = false;
+            sampleAndResolveMessageHostSlotLocked (
+                ti, vSlot, obsAudioSeq, nextSlot, hasNewerAudio, matchesAudioRaw, isConsistent);
             const bool rawMoved = trackParamChanged (0, vSlot, prev[0]);
 
             if (hasNewerAudio || rawMoved) {
-                lastSyncedAudioHostSlotSeq[ti] = obsAudioSeq;
-                if (rawMoved || nextSlot != t.slot) {
-                    prev[0] = vSlot;
-                    wbFlags[0] = false;
-                    pendingRow[0] = false;
-                }
-                if (matchesAudioRaw) {
-                    messageHostSlotCells[ti].clear();
-                } else {
-                    HostSlotRecord rec;
-                    rec.valid = true;
-                    rec.recordSeq = ++messageHostSlotRecordSeq[ti];
-                    rec.baselineGen = messageSlotBaselineGen[ti];
-                    rec.audioSlotSeq = obsAudioSeq;
-                    rec.audioOpSeq = lastDrainedAudioOpSeq;
-                    rec.resolvedSlot = nextSlot;
-                    rec.rawValue = vSlot;
-                    messageHostSlotCells[ti].publish (rec);
+                const bool stillQuiescent = isConsistent
+                    && audioHostSlotSeq[ti].load (std::memory_order_acquire) == obsAudioSeq
+                    && ! trackParamChanged (0, ptrs.slot->load (std::memory_order_acquire), vSlot);
+                if (stillQuiescent) {
+                    lastSyncedAudioHostSlotSeq[ti] = obsAudioSeq;
+                    if (rawMoved || nextSlot != t.slot) {
+                        prev[0] = vSlot;
+                        wbFlags[0] = false;
+                        pendingRow[0] = false;
+                    }
+                    if (matchesAudioRaw) {
+                        messageHostSlotCells[ti].clear();
+                    } else {
+                        HostSlotRecord rec;
+                        rec.valid = true;
+                        rec.hasRawValue = true;
+                        rec.recordSeq = ++messageHostSlotRecordSeq[ti];
+                        rec.baselineGen = messageSlotBaselineGen[ti];
+                        rec.audioSlotSeq = obsAudioSeq;
+                        rec.audioOpSeq = lastDrainedAudioOpSeq;
+                        rec.resolvedSlot = nextSlot;
+                        rec.rawValue = vSlot;
+                        messageHostSlotCells[ti].publish (rec);
+                    }
                 }
                 if (nextSlot != t.slot) {
                     sliderseq::applyTrackSlotValue (t, nextSlot);
@@ -2424,12 +2470,17 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
     if (audioState.seq < publishedBulkSeq.load (std::memory_order_acquire))
         return;
 
+    // Acquire any message-thread hysteresis records BEFORE loading APVTS slot floats so row[0] can never predate msgRec.
+    std::array<HostSlotRecord, sliderseq::maxTracks> msgSlotRecs {};
+    for (size_t ti = 0; ti < sliderseq::maxTracks; ++ti)
+        msgSlotRecs[ti] = messageHostSlotCells[ti].peekLatest();
+
     const float vGlobal = globalSwingParam != nullptr ? globalSwingParam->load (std::memory_order_relaxed) : lastHostGlobalSwing;
     std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks> vals {};
     for (int i = 0; i < sliderseq::maxTracks; ++i) {
         const auto& ptrs = paramPtrs[static_cast<size_t> (i)];
         auto& row = vals[static_cast<size_t> (i)];
-        row[0] = ptrs.slot->load (std::memory_order_relaxed);
+        row[0] = ptrs.slot->load (std::memory_order_acquire);
         row[1] = ptrs.mute->load (std::memory_order_relaxed);
         row[2] = ptrs.solo->load (std::memory_order_relaxed);
         row[3] = ptrs.velocity->load (std::memory_order_relaxed);
@@ -2483,7 +2534,7 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
             if (p == 0) {
                 const bool rawChanged = trackParamChanged (0, row[0], prev[0]);
                 const uint64_t curSlotSeq = audioHostSlotSeq[ti].load (std::memory_order_relaxed);
-                const auto& msgRec = messageHostSlotCells[ti].peekLatest();
+                const auto& msgRec = msgSlotRecs[ti];
                 const bool hasValidMsg = msgRec.valid
                     && msgRec.recordSeq > lastRetiredMsgSlotRecordSeq[ti]
                     && msgRec.baselineGen == audioState.slotBaselineGen[ti]
@@ -2530,6 +2581,7 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
                 audioTrackHostEpoch[ti][0].fetch_add (1u, std::memory_order_release);
                 HostSlotRecord audioRec;
                 audioRec.valid = true;
+                audioRec.hasRawValue = true;
                 audioRec.recordSeq = nextSlotSeq;
                 audioRec.baselineGen = audioState.slotBaselineGen[ti];
                 audioRec.audioSlotSeq = nextSlotSeq;

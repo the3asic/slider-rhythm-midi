@@ -321,6 +321,7 @@ private:
 
     struct HostSlotRecord {
         bool valid = false;
+        bool hasRawValue = true;
         uint64_t recordSeq = 0;
         uint64_t baselineGen = 0;
         uint64_t audioSlotSeq = 0;
@@ -535,9 +536,10 @@ private:
 
     float loadRawTrackParam (int trackIndex, int paramIdx) const noexcept;
     void bumpMessageSlotBaselineLocked (size_t trackIdx) noexcept;
-    bool resolveMessageHostSlotLocked (size_t trackIdx, float vSlot, uint64_t& outObservedAudioSeq,
-                                       int& outResolvedSlot, bool& outHasNewerAudio,
-                                       bool& outMatchesAudioRaw) const noexcept;
+    bool sampleAndResolveMessageHostSlotLocked (size_t trackIdx, float& outSampledRaw,
+                                                uint64_t& outObservedAudioSeq, int& outResolvedSlot,
+                                                bool& outHasNewerAudio, bool& outMatchesAudioRaw,
+                                                bool& outConsistent) const noexcept;
     bool isAudioHostParamStillCurrentLocked (int trackIndex, int paramIdx, float observedVal, uint32_t observedEpoch,
                                              float* outCurrentRaw = nullptr) const noexcept;
     void recomputePendingAudioCcFlagLocked() noexcept;
