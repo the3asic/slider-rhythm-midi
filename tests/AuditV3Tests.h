@@ -1229,5 +1229,132 @@ static void runAuditV3RegressionTests() {
         require (fp->snapshot()->sequence.tracks[1].slot == 7
                  && std::abs (p1->getValue() - (7.0f / 8.0f)) < 1e-5f,
                  "V3-16d: CC writeback after host hysteresis failed to settle Track 1 at Slot 7 (7/8)");
+
+        // 16e: >4096 host raw updates with editor closed (zero intervening snapshots) must NEVER wrap/alias an older message record.
+        ph.playing = false;
+        fp->edit ([] (auto& s) {
+            s.sequence.tracks[1].slot = 4;
+            s.sequence.tracks[1].gateTicks = 288.0;
+        });
+        midi.clear();
+        fp->processBlock (audio, midi);
+        // Leave a message-thread record at Slot 4 / 0.56, then never call snapshot() again across >4100 raw transitions:
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16e: Expected initial Slot 4 @ 0.56 message record");
+
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+
+        juce::AudioBuffer<float> tinyAudio (2, 16);
+        const double ppqPerTinyBlock = 16.0 * 120.0 / (60.0 * 48000.0);
+        gAllocationCount = 0;
+        gCountAllocations = true;
+        for (int step = 0; step < 4092; ++step) {
+            const float v = (step & 1) == 0 ? 0.561f : 0.56f;
+            p1->setValue (v);
+            p1->sendValueChangedMessageToListeners (v);
+            midi.clear();
+            fp->processBlock (tinyAudio, midi);
+        }
+
+        // Start a sustained Slot 5 note (step 1 @ 0.25 PPQ) right before crossing 4096 raw updates,
+        // then cross 4096..4112 with both alternating 0.56/0.561 and unchanged blocks:
+        ph.playing = true;
+        ph.ppq = 0.25;
+        midi.clear();
+        fp->processBlock (tinyAudio, midi);
+        ph.ppq += ppqPerTinyBlock;
+        bool startedSlot5Voice = false;
+        for (const auto m : midi)
+            if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 38)
+                startedSlot5Voice = true;
+        require (startedSlot5Voice, "V3-16e: Expected Slot 5 sustained Note On at 0.25 PPQ before 4096 crossing");
+
+        int wrapNoteOffs = 0;
+        for (int step = 0; step < 24; ++step) {
+            if ((step % 3) != 2) {
+                const float v = (step & 1) == 0 ? 0.561f : 0.56f;
+                p1->setValue (v);
+                p1->sendValueChangedMessageToListeners (v);
+            }
+            midi.clear();
+            fp->processBlock (tinyAudio, midi);
+            ph.ppq += ppqPerTinyBlock;
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOff() && m.getMessage().getNoteNumber() == 38)
+                    ++wrapNoteOffs;
+        }
+        gCountAllocations = false;
+        require (gAllocationCount == 0, "V3-16e: Long-running host hysteresis updates allocated heap memory");
+        require (wrapNoteOffs == 0 && fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16e: Stale message slot record aliased after 4096 sequence steps and reverted Slot 5 to Slot 4");
+
+        // 16f: Learned MIDI CC selects Slot 4 and its 0.50 writeback is acknowledged on audio thread;
+        // subsequent offline host 0.58 -> snapshot() -> 0.56 -> snapshot() MUST advance resuming audio to Slot 5!
+        ph.playing = false;
+        midi.clear();
+        fp->processBlock (audio, midi);
+        sendCC (*fp, 29, 64, 1); // CC 64 -> Slot 4 on 0..8 range
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16f: Expected learned CC 64 to select Slot 4");
+        fp->syncAudioCcToApvts();
+        midi.clear();
+        fp->processBlock (audio, midi); // Acknowledges 0.50 writeback on audio thread
+
+        // While audio is idle, host moves 0.50 -> 0.58 -> 0.56 with a snapshot after each:
+        p1->setValue (0.58f);
+        p1->sendValueChangedMessageToListeners (0.58f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5, "V3-16f: Offline 0.58 after CC must advance snapshot to Slot 5");
+        p1->setValue (0.56f);
+        p1->sendValueChangedMessageToListeners (0.56f);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5, "V3-16f: Offline 0.56 after CC must retain Slot 5");
+
+        ph.playing = true;
+        ph.ppq = 0.24;
+        sawStep1Hit = false;
+        for (int b = 0; b < 6; ++b) {
+            midi.clear();
+            fp->processBlock (audio, midi);
+            for (const auto m : midi)
+                if (m.getMessage().isNoteOn() && m.getMessage().getNoteNumber() == 38)
+                    sawStep1Hit = true;
+            ph.ppq += ppqPerBlock;
+        }
+        require (sawStep1Hit && fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16f: Leftover CC guard rejected post-CC offline message hysteresis and reverted Slot 5 to Slot 4");
+
+        // 16g: Unconsumed CC writeback superseded by an immediate host move before processBlock must retire cleanly,
+        // and text-to-value conversion accepts S05, SLOT 5, normalized decimals, T:THRU, and 0:MUTE.
+        ph.playing = false;
+        midi.clear();
+        fp->processBlock (audio, midi);
+        sendCC (*fp, 29, 80, 1); // CC 80 -> Slot 5 (5/8 = 0.625)
+        fp->syncAudioCcToApvts(); // Stores writeback (seq, 0.625) and writes 0.625 to APVTS
+        // Before processBlock consumes 0.625 writeback, host automation moves APVTS to 0.50 (Slot 4):
+        p1->setValue (0.50f);
+        p1->sendValueChangedMessageToListeners (0.50f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 4, "V3-16g: Host 0.50 override must reach Slot 4");
+        // Now host moves APVTS to 0.625 (Slot 5) — must NOT be swallowed as the retired 0.625 CC writeback!
+        p1->setValue (0.625f);
+        p1->sendValueChangedMessageToListeners (0.625f);
+        midi.clear();
+        fp->processBlock (audio, midi);
+        require (fp->snapshot()->sequence.tracks[1].slot == 5,
+                 "V3-16g: Unconsumed CC writeback was not retired when superseded and swallowed later host move to 0.625");
+
+        require (std::abs (p1->getValueForText ("S05") - 0.625f) < 1e-5f
+                 && std::abs (p1->getValueForText ("SLOT 5") - 0.625f) < 1e-5f
+                 && std::abs (p1->getValueForText ("0.625") - 0.625f) < 1e-5f
+                 && std::abs (p1->getValueForText ("T:THRU") - 1.0f) < 1e-5f
+                 && std::abs (p1->getValueForText ("0:MUTE") - 0.0f) < 1e-5f,
+                 "V3-16g: Slot parameter valueFromString failed on S05 / SLOT 5 / decimal / T:THRU / 0:MUTE");
     }
 }

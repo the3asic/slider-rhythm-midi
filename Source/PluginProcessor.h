@@ -129,7 +129,7 @@ public:
         bool hasAudioObservedHostVal = false;
         float audioObservedHostVal = 0.0f;
         uint32_t audioHostEpoch = 0;
-        uint32_t slotBaselineGen = 0;
+        uint64_t slotBaselineGen = 0;
         sliderseq::RenderPattern pattern {};
     };
 
@@ -317,6 +317,44 @@ private:
     static constexpr size_t kMaxUndoHistory = 64;
     static constexpr uint64_t kCaptureArmedBit = 1ull << 8;
     static constexpr uint64_t kCaptureNoNote = 0xFFull;
+    static constexpr uint32_t kDirtyBit = 0x80000000u;
+
+    struct HostSlotRecord {
+        bool valid = false;
+        uint64_t recordSeq = 0;
+        uint64_t baselineGen = 0;
+        uint64_t audioSlotSeq = 0;
+        uint64_t audioOpSeq = 0;
+        int resolvedSlot = sliderseq::defaultTrackSlot;
+        float rawValue = 0.0f;
+    };
+
+    struct WaitFreeHostSlotCell {
+        std::array<HostSlotRecord, 3> slots {};
+        int writerIdx = 1;
+        mutable int readerIdx = 2;
+        mutable std::atomic<uint32_t> sharedIdx { 0u };
+
+        void publish (const HostSlotRecord& rec) noexcept {
+            slots[static_cast<size_t> (writerIdx)] = rec;
+            const uint32_t prev = sharedIdx.exchange (static_cast<uint32_t> (writerIdx) | kDirtyBit,
+                                                      std::memory_order_acq_rel);
+            writerIdx = static_cast<int> (prev & 3u);
+        }
+
+        void clear() noexcept {
+            publish (HostSlotRecord {});
+        }
+
+        const HostSlotRecord& peekLatest() const noexcept {
+            if ((sharedIdx.load (std::memory_order_acquire) & kDirtyBit) != 0u) {
+                const uint32_t prev = sharedIdx.exchange (static_cast<uint32_t> (readerIdx),
+                                                          std::memory_order_acq_rel);
+                readerIdx = static_cast<int> (prev & 3u);
+            }
+            return slots[static_cast<size_t> (readerIdx)];
+        }
+    };
 
     struct TrackParamPtrs {
         std::atomic<float>* slot = nullptr;
@@ -339,8 +377,8 @@ private:
         BindingArray bindings {};
         float hostBaselineGlobalSwing = 0.0f;
         std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks> hostBaselineParams {};
-        std::array<uint32_t, sliderseq::maxTracks> slotBaselineGen {};
-        std::array<uint32_t, sliderseq::maxTracks> syncedAudioHostSlotSeq {};
+        std::array<uint64_t, sliderseq::maxTracks> slotBaselineGen {};
+        std::array<uint64_t, sliderseq::maxTracks> syncedAudioHostSlotSeq {};
     };
 
     // Compact routing snapshot (~320 bytes instead of 7,576-byte RenderState) for cheap audio-thread diff checks.
@@ -489,15 +527,15 @@ private:
                                           uint32_t restoreGenVal, bool bindingsTouched,
                                           float baselineGlobalSwing,
                                           const std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks>& baselineParams,
-                                          const std::array<uint32_t, sliderseq::maxTracks>& slotBaselineGens,
-                                          const std::array<uint32_t, sliderseq::maxTracks>& syncedAudioSlotSeqs) noexcept;
+                                          const std::array<uint64_t, sliderseq::maxTracks>& slotBaselineGens,
+                                          const std::array<uint64_t, sliderseq::maxTracks>& syncedAudioSlotSeqs) noexcept;
     static bool shouldPassNoteThrough (const sliderseq::RenderState& render, int channel, int note) noexcept;
     static bool isProtectedControlCc (int ccNumber) noexcept;
     static int midiMessagePriorityTier (const uint8_t* data, int numBytes) noexcept;
 
     float loadRawTrackParam (int trackIndex, int paramIdx) const noexcept;
     void bumpMessageSlotBaselineLocked (size_t trackIdx) noexcept;
-    bool resolveMessageHostSlotLocked (size_t trackIdx, float vSlot, uint32_t& outObservedAudioSeq,
+    bool resolveMessageHostSlotLocked (size_t trackIdx, float vSlot, uint64_t& outObservedAudioSeq,
                                        int& outResolvedSlot, bool& outHasNewerAudio,
                                        bool& outMatchesAudioRaw) const noexcept;
     bool isAudioHostParamStillCurrentLocked (int trackIndex, int paramIdx, float observedVal, uint32_t observedEpoch,
@@ -586,9 +624,9 @@ private:
     std::array<std::array<std::atomic<uint32_t>, kTrackHostParamCount>, sliderseq::maxTracks> audioTrackHostEpoch {};
     std::atomic<uint64_t> globalSwingWriteback { 0 };
     std::array<std::array<std::atomic<uint64_t>, kTrackHostParamCount>, sliderseq::maxTracks> trackParamWriteback {};
-    std::array<std::atomic<uint32_t>, sliderseq::maxTracks> audioHostSlotSeq {};
-    std::array<std::atomic<uint64_t>, sliderseq::maxTracks> audioHostSlotState {};
-    std::array<std::atomic<uint64_t>, sliderseq::maxTracks> messageHostSlotState {};
+    std::array<std::atomic<uint64_t>, sliderseq::maxTracks> audioHostSlotSeq {};
+    std::array<WaitFreeHostSlotCell, sliderseq::maxTracks> audioHostSlotCells {};
+    std::array<WaitFreeHostSlotCell, sliderseq::maxTracks> messageHostSlotCells {};
 
     // Strict lock ordering: apvtsNotifyMutex (outer, recursive) -> messageMutex (inner). Audio thread locks neither.
     mutable std::recursive_mutex apvtsNotifyMutex;
@@ -600,8 +638,9 @@ private:
     uint64_t lastRestoreSeq = 0;
     uint64_t lastBindingEditSeq = 0;
     uint64_t lastDrainedAudioOpSeq = 0;
-    std::array<uint32_t, sliderseq::maxTracks> messageSlotBaselineGen {};
-    std::array<uint32_t, sliderseq::maxTracks> lastSyncedAudioHostSlotSeq {};
+    std::array<uint64_t, sliderseq::maxTracks> messageSlotBaselineGen {};
+    std::array<uint64_t, sliderseq::maxTracks> lastSyncedAudioHostSlotSeq {};
+    std::array<uint64_t, sliderseq::maxTracks> messageHostSlotRecordSeq {};
     ApvtsSyncDelta pendingAudioCcApvtsDelta {};
     ApvtsSyncDelta inFlightApvtsPending {};
     bool hasPendingAudioCcApvtsDelta = false;
@@ -612,7 +651,6 @@ private:
     std::vector<UndoEntry> redoStack;
 
     // Wait-free triple buffer for bulk UI -> Audio syncs.
-    static constexpr uint32_t kDirtyBit = 0x80000000u;
     std::array<FullAudioState, 3> fullSyncSlots {};
     int writerSyncSlot = 1;
     int readerSyncSlot = 2;
@@ -639,8 +677,7 @@ private:
     uint32_t lastConsumedGlobalWbSeq = 0;
     std::array<std::array<uint64_t, kTrackHostParamCount>, sliderseq::maxTracks> lastTrackAudioCcOpSeq {};
     std::array<std::array<uint32_t, kTrackHostParamCount>, sliderseq::maxTracks> lastConsumedTrackWbSeq {};
-    std::array<bool, sliderseq::maxTracks> hasAudioSlotCcAtSeq {};
-    std::array<uint32_t, sliderseq::maxTracks> audioSlotCcSeq {};
+    std::array<uint64_t, sliderseq::maxTracks> lastRetiredMsgSlotRecordSeq {};
     std::array<std::array<uint64_t, controlCount>, sliderseq::maxTracks> audioBindingOpSeq {};
     std::array<std::array<bool, controlCount>, sliderseq::maxTracks> audioToggleLastHigh {};
     std::array<uint8_t, 128> boundCcMask {};

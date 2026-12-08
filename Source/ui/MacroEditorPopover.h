@@ -521,8 +521,12 @@ private:
                     }
                     return targetValBox.getValue();
                 }
-                if (tgt == sliderseq::MacroTarget::slot && up == "T")
-                    return static_cast<double> (maxV);
+                if (tgt == sliderseq::MacroTarget::slot) {
+                    if (up == "T" || up == "TOP" || up.startsWith ("T:"))
+                        return static_cast<double> (maxV);
+                    if (up == "BOT" || up == "0BOT" || up == "EMPTY" || up.startsWith ("0:"))
+                        return static_cast<double> (minV);
+                }
                 const auto digits = text.retainCharacters ("0123456789");
                 if (digits.isEmpty()) return targetValBox.getValue();
                 return static_cast<double> (std::clamp (digits.getIntValue(), minV, maxV));

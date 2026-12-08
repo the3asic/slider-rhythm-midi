@@ -122,40 +122,6 @@ inline uint32_t opSeqTo32NonZero (uint64_t seq) noexcept {
     return lo == 0u ? 1u : lo;
 }
 
-static_assert (std::atomic<uint64_t>::is_always_lock_free, "64-bit lock-free atomics required for RT slot sync");
-
-inline uint32_t maskSlotGen16 (uint32_t gen) noexcept {
-    const uint32_t masked = gen & 0xffffu;
-    return masked == 0u ? 1u : masked;
-}
-
-inline uint32_t nextSlotGen16 (uint32_t gen) noexcept {
-    return maskSlotGen16 (gen + 1u);
-}
-
-inline uint64_t packHostSlotState (uint32_t baselineGen, uint32_t slotSeq, int resolvedSlot, float rawValue) noexcept {
-    uint32_t rawBits = 0u;
-    std::memcpy (&rawBits, &rawValue, sizeof (uint32_t));
-    const uint64_t gen16 = static_cast<uint64_t> (maskSlotGen16 (baselineGen));
-    const uint64_t seq12 = static_cast<uint64_t> (slotSeq & 0x0fffu);
-    const uint64_t slot4 = static_cast<uint64_t> (std::clamp (resolvedSlot, 0, sliderseq::slotsPerTrack + 1) & 0x0f);
-    return (gen16 << 48) | (seq12 << 36) | (slot4 << 32) | static_cast<uint64_t> (rawBits);
-}
-
-inline bool unpackHostSlotState (uint64_t packed, uint32_t& outGen16, uint32_t& outSeq12,
-                                 int& outSlot, float& outRawValue) noexcept {
-    if (packed == 0ull)
-        return false;
-    outGen16 = static_cast<uint32_t> ((packed >> 48) & 0xffffu);
-    if (outGen16 == 0u)
-        return false;
-    outSeq12 = static_cast<uint32_t> ((packed >> 36) & 0x0fffu);
-    outSlot = static_cast<int> ((packed >> 32) & 0x0fu);
-    const uint32_t rawBits = static_cast<uint32_t> (packed & 0xffffffffull);
-    std::memcpy (&outRawValue, &rawBits, sizeof (float));
-    return true;
-}
-
 template <typename TrackType>
 inline float extractTrackHostParamValue (const TrackType& t, int paramIdx) noexcept {
     switch (paramIdx) {
@@ -412,11 +378,25 @@ juce::AudioProcessorValueTreeState::ParameterLayout SliderRhythmMidiProcessor::c
                         const float pct = t.dropLastCharacters (1).getFloatValue() * 0.01f;
                         return std::isfinite (pct) ? std::clamp (pct, 0.0f, 1.0f) : 0.0f;
                     }
-                    if (t == "TOP" || t == "T" || t == "THRU" || t == "T THRU" || t == "T BLK" || t == "T MUTE")
+                    if (t == "TOP" || t == "T" || t == "THRU" || t.startsWith ("T ") || t.startsWith ("T:"))
                         return sliderseq::trackSlotToNormalized (sliderseq::trackMaxSlot (zones, topMode), zones, botMode, topMode);
-                    if (t == "0 BOT" || t == "BOT" || t == "EMPTY" || t == "0 BLOCK" || t == "0 BLK" || t == "0 MUTE" || t == "0 THRU")
+                    if (t == "BOT" || t == "EMPTY" || t.startsWith ("0 ") || t.startsWith ("0:"))
                         return sliderseq::trackSlotToNormalized (sliderseq::trackMinSlot (botMode), zones, botMode, topMode);
-                    const int s = sliderseq::clampTrackSlot (t.getIntValue(), zones, botMode, topMode);
+                    if (t.containsChar ('.')) {
+                        const float fv = t.getFloatValue();
+                        if (! std::isfinite (fv))
+                            return 0.0f;
+                        if (fv >= 0.0f && fv <= 1.0f)
+                            return fv;
+                        const int s = sliderseq::clampTrackSlot (static_cast<int> (std::lround (fv)), zones, botMode, topMode);
+                        return sliderseq::trackSlotToNormalized (s, zones, botMode, topMode);
+                    }
+                    juce::String numText = t;
+                    if (numText.startsWith ("SLOT"))
+                        numText = numText.substring (4).trim();
+                    else if (numText.startsWithChar ('S') && numText.substring (1).trim().isNotEmpty())
+                        numText = numText.substring (1).trim();
+                    const int s = sliderseq::clampTrackSlot (numText.getIntValue(), zones, botMode, topMode);
                     return sliderseq::trackSlotToNormalized (s, zones, botMode, topMode);
                 })));
     }
@@ -494,11 +474,11 @@ SliderRhythmMidiProcessor::SliderRhythmMidiProcessor()
         };
         lastHostParamValues[static_cast<size_t> (i)] = initVals;
         lastSnapshotHostValues[static_cast<size_t> (i)] = initVals;
-        messageSlotBaselineGen[static_cast<size_t> (i)] = 1u;
-        lastSyncedAudioHostSlotSeq[static_cast<size_t> (i)] = 0u;
-        audioHostSlotSeq[static_cast<size_t> (i)].store (0u, std::memory_order_relaxed);
-        audioHostSlotState[static_cast<size_t> (i)].store (0ull, std::memory_order_relaxed);
-        messageHostSlotState[static_cast<size_t> (i)].store (0ull, std::memory_order_relaxed);
+        messageSlotBaselineGen[static_cast<size_t> (i)] = 1ull;
+        lastSyncedAudioHostSlotSeq[static_cast<size_t> (i)] = 0ull;
+        messageHostSlotRecordSeq[static_cast<size_t> (i)] = 0ull;
+        audioHostSlotSeq[static_cast<size_t> (i)].store (0ull, std::memory_order_relaxed);
+        lastRetiredMsgSlotRecordSeq[static_cast<size_t> (i)] = 0ull;
         for (int p = 0; p < kTrackHostParamCount; ++p) {
             audioTrackHostEpoch[static_cast<size_t> (i)][static_cast<size_t> (p)].store (0u, std::memory_order_relaxed);
             trackParamWriteback[static_cast<size_t> (i)][static_cast<size_t> (p)].store (0ull, std::memory_order_relaxed);
@@ -596,6 +576,7 @@ void SliderRhythmMidiProcessor::setGlobalSwingValue (int plainValue, bool wrapGe
     const float expectedRaw = expectedApvtsRawValue (param, static_cast<float> (clamped));
 
     ScopedApvtsTransaction tx (apvtsNotifyMutex, apvtsTxDepth, apvtsWriteSeq);
+    globalSwingWriteback.store (0ull, std::memory_order_release);
     StateOp op;
     op.kind = OpKind::setGlobalSwing;
     op.arg0 = clamped;
@@ -611,6 +592,7 @@ void SliderRhythmMidiProcessor::setGlobalSwingValue (int plainValue, bool wrapGe
 
     {
         std::lock_guard<std::mutex> lock (messageMutex);
+        drainAudioToUiLocked();
         if (syncApvtsToSnapshotLocked())
             publishFullStateLocked (false, true);
     }
@@ -632,6 +614,8 @@ void SliderRhythmMidiProcessor::syncSingleTrackSlotApvts (int trackIndex) {
         targetNorm = extractTrackHostParamValue (tr, 0);
         const float expectedRaw = expectedApvtsRawValue (slotParam, targetNorm);
         lastSnapshotHostValues[ti][0] = expectedRaw;
+        hasPluginWritebackRaw[ti][0] = false;
+        trackParamWriteback[ti][0].store (0ull, std::memory_order_release);
         pendingAudioCcApvtsDelta.dirty[ti][0] = false;
         inFlightApvtsPending.dirty[ti][0] = false;
         bumpMessageSlotBaselineLocked (ti);
@@ -648,6 +632,7 @@ void SliderRhythmMidiProcessor::syncSingleTrackSlotApvts (int trackIndex) {
 
     {
         std::lock_guard<std::mutex> lock (messageMutex);
+        drainAudioToUiLocked();
         if (syncApvtsToSnapshotLocked())
             publishFullStateLocked (false, true);
     }
@@ -789,6 +774,8 @@ void SliderRhythmMidiProcessor::setHostParamValue (int trackIndex, const char* s
     const float expectedRaw = expectedApvtsRawValue (param, effectiveValue);
 
     ScopedApvtsTransaction tx (apvtsNotifyMutex, apvtsTxDepth, apvtsWriteSeq);
+    if (paramSlotIdx >= 0)
+        trackParamWriteback[static_cast<size_t> (trackIndex)][static_cast<size_t> (paramSlotIdx)].store (0ull, std::memory_order_release);
     if (mapped) {
         op.syncHostBaseline = (param != nullptr);
         op.hostBaselineValue = expectedRaw;
@@ -805,6 +792,7 @@ void SliderRhythmMidiProcessor::setHostParamValue (int trackIndex, const char* s
 
     if (paramSlotIdx >= 0) {
         std::lock_guard<std::mutex> lock (messageMutex);
+        drainAudioToUiLocked();
         if (syncApvtsToSnapshotLocked())
             publishFullStateLocked (false, true);
     }
@@ -1111,8 +1099,8 @@ SliderRhythmMidiProcessor::FullAudioState SliderRhythmMidiProcessor::makeAudioSt
     uint32_t restoreGenVal, bool bindingsTouched,
     float baselineGlobalSwing,
     const std::array<std::array<float, kTrackHostParamCount>, sliderseq::maxTracks>& baselineParams,
-    const std::array<uint32_t, sliderseq::maxTracks>& slotBaselineGens,
-    const std::array<uint32_t, sliderseq::maxTracks>& syncedAudioSlotSeqs) noexcept {
+    const std::array<uint64_t, sliderseq::maxTracks>& slotBaselineGens,
+    const std::array<uint64_t, sliderseq::maxTracks>& syncedAudioSlotSeqs) noexcept {
     FullAudioState out;
     out.seq = seq;
     out.audioOpSeq = drainedAudioOpSeq;
@@ -1559,14 +1547,9 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
         case OpKind::setSwingGrid: sliderseq::clearLegacyGrooves (render); render.swingGrid = sliderseq::clampSwingGrid (op.arg0); break;
         case OpKind::setSlot:
             sliderseq::applyTrackSlotValue (track, op.arg0);
-            if (op.slotBaselineGen != 0u) {
+            if (op.slotBaselineGen != 0ull)
                 target.slotBaselineGen[static_cast<size_t> (t)] = op.slotBaselineGen;
-                hasAudioSlotCcAtSeq[static_cast<size_t> (t)] = false;
-            } else {
-                hasAudioSlotCcAtSeq[static_cast<size_t> (t)] = true;
-                audioSlotCcSeq[static_cast<size_t> (t)] = audioHostSlotSeq[static_cast<size_t> (t)].load (std::memory_order_relaxed);
-            }
-            audioHostSlotState[static_cast<size_t> (t)].store (0ull, std::memory_order_release);
+            audioHostSlotCells[static_cast<size_t> (t)].clear();
             break;
         case OpKind::setActiveZones: {
             const int oldZones = track.activeZones;
@@ -1576,10 +1559,9 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
                 track.slot, oldZones, track.bottomMode, track.topMode,
                 newZones, track.bottomMode, track.topMode);
             sliderseq::applyTrackSlotValue (track, remapped);
-            if (op.slotBaselineGen != 0u)
+            if (op.slotBaselineGen != 0ull)
                 target.slotBaselineGen[static_cast<size_t> (t)] = op.slotBaselineGen;
-            hasAudioSlotCcAtSeq[static_cast<size_t> (t)] = false;
-            audioHostSlotState[static_cast<size_t> (t)].store (0ull, std::memory_order_release);
+            audioHostSlotCells[static_cast<size_t> (t)].clear();
             break;
         }
         case OpKind::setTopMode: {
@@ -1590,10 +1572,9 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
                 track.slot, track.activeZones, track.bottomMode, oldTop,
                 track.activeZones, track.bottomMode, newTop);
             sliderseq::applyTrackSlotValue (track, remapped);
-            if (op.slotBaselineGen != 0u)
+            if (op.slotBaselineGen != 0ull)
                 target.slotBaselineGen[static_cast<size_t> (t)] = op.slotBaselineGen;
-            hasAudioSlotCcAtSeq[static_cast<size_t> (t)] = false;
-            audioHostSlotState[static_cast<size_t> (t)].store (0ull, std::memory_order_release);
+            audioHostSlotCells[static_cast<size_t> (t)].clear();
             break;
         }
         case OpKind::setMidMode:
@@ -1607,10 +1588,9 @@ void SliderRhythmMidiProcessor::applyOpToAudio (const StateOp& op, FullAudioStat
                 track.slot, track.activeZones, oldBot, track.topMode,
                 track.activeZones, newBot, track.topMode);
             sliderseq::applyTrackSlotValue (track, remapped);
-            if (op.slotBaselineGen != 0u)
+            if (op.slotBaselineGen != 0ull)
                 target.slotBaselineGen[static_cast<size_t> (t)] = op.slotBaselineGen;
-            hasAudioSlotCcAtSeq[static_cast<size_t> (t)] = false;
-            audioHostSlotState[static_cast<size_t> (t)].store (0ull, std::memory_order_release);
+            audioHostSlotCells[static_cast<size_t> (t)].clear();
             break;
         }
         case OpKind::setMacroValue:
@@ -1811,32 +1791,33 @@ float SliderRhythmMidiProcessor::loadRawTrackParam (int trackIndex, int paramIdx
 }
 
 void SliderRhythmMidiProcessor::bumpMessageSlotBaselineLocked (size_t trackIdx) noexcept {
-    messageSlotBaselineGen[trackIdx] = nextSlotGen16 (messageSlotBaselineGen[trackIdx]);
+    ++messageSlotBaselineGen[trackIdx];
+    if (messageSlotBaselineGen[trackIdx] == 0ull)
+        messageSlotBaselineGen[trackIdx] = 1ull;
     lastSyncedAudioHostSlotSeq[trackIdx] = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
-    messageHostSlotState[trackIdx].store (0ull, std::memory_order_release);
+    messageHostSlotCells[trackIdx].clear();
 }
 
 bool SliderRhythmMidiProcessor::resolveMessageHostSlotLocked (
-    size_t trackIdx, float vSlot, uint32_t& outObservedAudioSeq,
+    size_t trackIdx, float vSlot, uint64_t& outObservedAudioSeq,
     int& outResolvedSlot, bool& outHasNewerAudio, bool& outMatchesAudioRaw) const noexcept {
     const auto& t = messageState.sequence.tracks[trackIdx];
-    outObservedAudioSeq = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
+    const uint64_t curAudioSeq = audioHostSlotSeq[trackIdx].load (std::memory_order_acquire);
+    outObservedAudioSeq = curAudioSeq;
     outHasNewerAudio = false;
     outMatchesAudioRaw = false;
 
     if (! pendingAudioCcApvtsDelta.dirty[trackIdx][0]
-        && outObservedAudioSeq != lastSyncedAudioHostSlotSeq[trackIdx]) {
-        uint32_t audioGen16 = 0u;
-        uint32_t audioSeq12 = 0u;
-        int audioSlot = t.slot;
-        float audioRaw = 0.0f;
-        if (unpackHostSlotState (audioHostSlotState[trackIdx].load (std::memory_order_acquire),
-                                 audioGen16, audioSeq12, audioSlot, audioRaw)
-            && audioGen16 == maskSlotGen16 (messageSlotBaselineGen[trackIdx])) {
+        && curAudioSeq > lastSyncedAudioHostSlotSeq[trackIdx]) {
+        const auto& audioRec = audioHostSlotCells[trackIdx].peekLatest();
+        if (audioRec.valid
+            && audioRec.baselineGen == messageSlotBaselineGen[trackIdx]
+            && audioRec.audioSlotSeq > lastSyncedAudioHostSlotSeq[trackIdx]) {
+            outObservedAudioSeq = std::max (curAudioSeq, audioRec.audioSlotSeq);
             outHasNewerAudio = true;
             const int clampedAudioSlot = sliderseq::clampTrackSlot (
-                audioSlot, t.activeZones, t.bottomMode, t.topMode);
-            if (! trackParamChanged (0, vSlot, audioRaw)) {
+                audioRec.resolvedSlot, t.activeZones, t.bottomMode, t.topMode);
+            if (! trackParamChanged (0, vSlot, audioRec.rawValue)) {
                 outMatchesAudioRaw = true;
                 outResolvedSlot = clampedAudioSlot;
                 return true;
@@ -1913,7 +1894,7 @@ void SliderRhythmMidiProcessor::drainAudioToUiLocked() {
         const size_t pi = static_cast<size_t> (pIdx);
         if (pi == 0) {
             lastSyncedAudioHostSlotSeq[ti] = audioHostSlotSeq[ti].load (std::memory_order_acquire);
-            messageHostSlotState[ti].store (0ull, std::memory_order_release);
+            messageHostSlotCells[ti].clear();
         }
         lastSnapshotHostValues[ti][pi] = observedHostVal;
         pendingAudioCcApvtsDelta.dirty[ti][pi] = true;
@@ -2207,6 +2188,9 @@ void SliderRhythmMidiProcessor::applyApvtsSyncDelta (const ApvtsSyncDelta& delta
                             hasPluginWritebackGlobalRaw = true;
                             globalSwingWriteback.store (packWriteback (opSeqTo32NonZero (delta.globalAudioOpSeq), expectedRaw),
                                                         std::memory_order_release);
+                        } else {
+                            hasPluginWritebackGlobalRaw = false;
+                            globalSwingWriteback.store (0ull, std::memory_order_release);
                         }
                         shouldWrite = true;
                     }
@@ -2251,6 +2235,9 @@ void SliderRhythmMidiProcessor::applyApvtsSyncDelta (const ApvtsSyncDelta& delta
                             trackParamWriteback[ti][pi].store (
                                 packWriteback (opSeqTo32NonZero (delta.audioOpSeq[ti][pi]), expectedRaw),
                                 std::memory_order_release);
+                        } else {
+                            hasPluginWritebackRaw[ti][pi] = false;
+                            trackParamWriteback[ti][pi].store (0ull, std::memory_order_release);
                         }
                         shouldWrite = true;
                     }
@@ -2290,6 +2277,7 @@ void SliderRhythmMidiProcessor::syncAudioCcToApvts() {
     applyApvtsSyncDelta (delta);
     {
         std::lock_guard<std::mutex> lock (messageMutex);
+        drainAudioToUiLocked();
         if (syncApvtsToSnapshotLocked())
             publishFullStateLocked (false, true);
     }
@@ -2312,7 +2300,7 @@ bool SliderRhythmMidiProcessor::hasPendingHostOrAudioChanges() const noexcept {
             const float curSlot = loadRawTrackParam (i, 0);
             if (trackParamChanged (0, curSlot, prev[0]))
                 return true;
-            uint32_t obsSeq = 0u;
+            uint64_t obsSeq = 0ull;
             int resolvedSlot = messageState.sequence.tracks[ti].slot;
             bool hasNewerAudio = false;
             bool matchesAudioRaw = false;
@@ -2354,7 +2342,7 @@ bool SliderRhythmMidiProcessor::syncApvtsToSnapshotLocked() {
 
         if (! inFlight[0]) {
             const float vSlot = ptrs.slot->load (std::memory_order_relaxed);
-            uint32_t obsAudioSeq = 0u;
+            uint64_t obsAudioSeq = 0ull;
             int nextSlot = t.slot;
             bool hasNewerAudio = false;
             bool matchesAudioRaw = false;
@@ -2369,11 +2357,17 @@ bool SliderRhythmMidiProcessor::syncApvtsToSnapshotLocked() {
                     pendingRow[0] = false;
                 }
                 if (matchesAudioRaw) {
-                    messageHostSlotState[ti].store (0ull, std::memory_order_release);
+                    messageHostSlotCells[ti].clear();
                 } else {
-                    messageHostSlotState[ti].store (
-                        packHostSlotState (messageSlotBaselineGen[ti], obsAudioSeq, nextSlot, vSlot),
-                        std::memory_order_release);
+                    HostSlotRecord rec;
+                    rec.valid = true;
+                    rec.recordSeq = ++messageHostSlotRecordSeq[ti];
+                    rec.baselineGen = messageSlotBaselineGen[ti];
+                    rec.audioSlotSeq = obsAudioSeq;
+                    rec.audioOpSeq = lastDrainedAudioOpSeq;
+                    rec.resolvedSlot = nextSlot;
+                    rec.rawValue = vSlot;
+                    messageHostSlotCells[ti].publish (rec);
                 }
                 if (nextSlot != t.slot) {
                     sliderseq::applyTrackSlotValue (t, nextSlot);
@@ -2464,6 +2458,8 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
             // Our own plugin CC writeback landed: confirm without bumping host epoch or reverting newer CC.
             lastConsumedGlobalWbSeq = wbSeq;
         } else {
+            if (wbSeq != 0u)
+                lastConsumedGlobalWbSeq = wbSeq;
             const int targetGlobal = std::clamp (static_cast<int> (std::lround (vGlobal)), -100, 100);
             if (targetGlobal != audioState.render.globalSwing) {
                 sliderseq::clearLegacyGrooves (audioState.render);
@@ -2486,22 +2482,22 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
             const size_t pi = static_cast<size_t> (p);
             if (p == 0) {
                 const bool rawChanged = trackParamChanged (0, row[0], prev[0]);
-                const uint32_t curSlotSeq = audioHostSlotSeq[ti].load (std::memory_order_relaxed);
-                uint32_t msgGen16 = 0u;
-                uint32_t msgSeq12 = 0u;
-                int msgSlot = t.slot;
-                float msgRaw = 0.0f;
-                const uint64_t msgPacked = messageHostSlotState[ti].load (std::memory_order_acquire);
-                const bool hasValidMsg = ! (hasAudioSlotCcAtSeq[ti] && audioSlotCcSeq[ti] == curSlotSeq)
-                    && unpackHostSlotState (msgPacked, msgGen16, msgSeq12, msgSlot, msgRaw)
-                    && msgGen16 == maskSlotGen16 (audioState.slotBaselineGen[ti])
-                    && msgSeq12 == (curSlotSeq & 0x0fffu);
+                const uint64_t curSlotSeq = audioHostSlotSeq[ti].load (std::memory_order_relaxed);
+                const auto& msgRec = messageHostSlotCells[ti].peekLatest();
+                const bool hasValidMsg = msgRec.valid
+                    && msgRec.recordSeq > lastRetiredMsgSlotRecordSeq[ti]
+                    && msgRec.baselineGen == audioState.slotBaselineGen[ti]
+                    && msgRec.audioSlotSeq == curSlotSeq
+                    && msgRec.audioOpSeq >= lastTrackAudioCcOpSeq[ti][0];
                 const int clampedMsgSlot = hasValidMsg
-                    ? sliderseq::clampTrackSlot (msgSlot, t.activeZones, t.bottomMode, t.topMode)
+                    ? sliderseq::clampTrackSlot (msgRec.resolvedSlot, t.activeZones, t.bottomMode, t.topMode)
                     : t.slot;
 
-                if (! rawChanged && (! hasValidMsg || clampedMsgSlot == t.slot))
+                if (! rawChanged && (! hasValidMsg || clampedMsgSlot == t.slot)) {
+                    if (hasValidMsg)
+                        lastRetiredMsgSlotRecordSeq[ti] = msgRec.recordSeq;
                     continue;
+                }
 
                 prev[0] = row[0];
                 if (rawChanged) {
@@ -2513,10 +2509,12 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
                         lastConsumedTrackWbSeq[ti][0] = wbSeq;
                         continue;
                     }
+                    if (wbSeq != 0u)
+                        lastConsumedTrackWbSeq[ti][0] = wbSeq;
                 }
 
                 int nextSlot = t.slot;
-                if (hasValidMsg && ! trackParamChanged (0, row[0], msgRaw)) {
+                if (hasValidMsg && ! trackParamChanged (0, row[0], msgRec.rawValue)) {
                     nextSlot = clampedMsgSlot;
                 } else {
                     const int baseSlot = hasValidMsg ? clampedMsgSlot : t.slot;
@@ -2524,13 +2522,20 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
                         row[0], baseSlot, t.activeZones, t.bottomMode, t.topMode);
                 }
 
-                const uint32_t nextSlotSeq = curSlotSeq + 1u;
-                hasAudioSlotCcAtSeq[ti] = false;
+                if (msgRec.valid && msgRec.recordSeq > lastRetiredMsgSlotRecordSeq[ti])
+                    lastRetiredMsgSlotRecordSeq[ti] = msgRec.recordSeq;
+
+                const uint64_t nextSlotSeq = curSlotSeq + 1ull;
                 ov.dirtyMask &= ~1u;
                 audioTrackHostEpoch[ti][0].fetch_add (1u, std::memory_order_release);
-                audioHostSlotState[ti].store (
-                    packHostSlotState (audioState.slotBaselineGen[ti], nextSlotSeq, nextSlot, row[0]),
-                    std::memory_order_release);
+                HostSlotRecord audioRec;
+                audioRec.valid = true;
+                audioRec.recordSeq = nextSlotSeq;
+                audioRec.baselineGen = audioState.slotBaselineGen[ti];
+                audioRec.audioSlotSeq = nextSlotSeq;
+                audioRec.resolvedSlot = nextSlot;
+                audioRec.rawValue = row[0];
+                audioHostSlotCells[ti].publish (audioRec);
                 audioHostSlotSeq[ti].store (nextSlotSeq, std::memory_order_release);
 
                 if (nextSlot == t.slot)
@@ -2553,6 +2558,8 @@ void SliderRhythmMidiProcessor::pullHostParamsIntoAudio (juce::MidiBuffer& outMi
                 lastConsumedTrackWbSeq[ti][pi] = wbSeq;
                 continue;
             }
+            if (wbSeq != 0u)
+                lastConsumedTrackWbSeq[ti][pi] = wbSeq;
 
             const float currentAudioPlain = extractTrackHostParamValue (t, p);
             const float incomingPlain = (p == 1 || p == 2) ? (row[pi] >= 0.5f ? 1.0f : 0.0f) : std::round (row[pi]);
@@ -2928,6 +2935,7 @@ void SliderRhythmMidiProcessor::edit (const std::function<void (Snapshot&)>& cha
         applyApvtsSyncDelta (apvtsDelta);
         {
             std::lock_guard<std::mutex> lock (messageMutex);
+            drainAudioToUiLocked();
             if (syncApvtsToSnapshotLocked())
                 publishFullStateLocked (false, true);
         }
@@ -3485,17 +3493,15 @@ void SliderRhythmMidiProcessor::syncFromUi (juce::MidiBuffer& outMidi) noexcept 
             lastHostGlobalSwing = incoming.hostBaselineGlobalSwing;
             lastHostParamValues = incoming.hostBaselineParams;
             if (isNewRestore) {
-                hasAudioSlotCcAtSeq.fill (false);
-                audioSlotCcSeq.fill (0u);
-                for (auto& s : audioHostSlotState)
-                    s.store (0ull, std::memory_order_release);
+                lastRetiredMsgSlotRecordSeq.fill (0ull);
+                for (auto& cell : audioHostSlotCells)
+                    cell.clear();
             } else {
                 for (size_t ti = 0; ti < sliderseq::maxTracks; ++ti) {
                     if (incoming.slotBaselineGen[ti] != prevSlotGen[ti]) {
-                        hasAudioSlotCcAtSeq[ti] = false;
-                        audioHostSlotState[ti].store (0ull, std::memory_order_release);
-                    } else if ((hasAudioSlotCcAtSeq[ti] && lastTrackAudioCcOpSeq[ti][0] > incoming.audioOpSeq)
-                               || audioHostSlotSeq[ti].load (std::memory_order_acquire) != incoming.syncedAudioHostSlotSeq[ti]) {
+                        audioHostSlotCells[ti].clear();
+                    } else if (lastTrackAudioCcOpSeq[ti][0] > incoming.audioOpSeq
+                               || audioHostSlotSeq[ti].load (std::memory_order_acquire) > incoming.syncedAudioHostSlotSeq[ti]) {
                         auto& rt = audioState.render.tracks[ti];
                         rt.slot = sliderseq::clampTrackSlot (prevSlots[ti], rt.activeZones, rt.bottomMode, rt.topMode);
                         rt.lastPatternSlot = std::clamp (prevLastPatternSlots[ti], 1, rt.activeZones);
@@ -5106,6 +5112,7 @@ void SliderRhythmMidiProcessor::setStateInformation (const void* data, int size)
     applyApvtsSyncDelta (fullDelta);
     {
         std::lock_guard<std::mutex> lock (messageMutex);
+        drainAudioToUiLocked();
         if (syncApvtsToSnapshotLocked())
             publishFullStateLocked (false, true);
     }
